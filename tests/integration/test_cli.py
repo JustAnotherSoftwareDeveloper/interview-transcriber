@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import logging
 from typing import TYPE_CHECKING
 
 import pytest
@@ -11,8 +12,10 @@ from click.testing import CliRunner
 
 from interview_transcriber.cli import commands
 from interview_transcriber.cli.app import cli
+from interview_transcriber.cli.runtime import PACKAGE_LOGGER_NAME
 from interview_transcriber.pipeline.service import TranscriptionService
 from interview_transcriber.pipeline.whisper_adapter import preload_nvidia_cuda_libs
+from interview_transcriber.shared.errors import ArtifactNotFoundError
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -115,3 +118,72 @@ def test_preload_nvidia_cuda_libs_handles_missing_nvidia_namespace(
 
     monkeypatch.setattr(importlib.util, "find_spec", _raise_missing)
     assert preload_nvidia_cuda_libs() == ()
+
+
+@pytest.mark.unit
+def test_package_root_logger_attaches_null_handler() -> None:
+    pkg_logger = logging.getLogger(PACKAGE_LOGGER_NAME)
+    assert any(isinstance(h, logging.NullHandler) for h in pkg_logger.handlers)
+
+
+@pytest.mark.integration
+def test_cli_verbose_log_file_keeps_doctor_stdout_json_pure(tmp_path: Path) -> None:
+    log_path = tmp_path / "logs" / "diag.log"
+    runner = CliRunner()
+    result = runner.invoke(
+        cli,
+        ["-v", "--log-file", str(log_path), "doctor", "--json"],
+    )
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert "ffmpeg" in payload
+    assert log_path.is_file()
+    log_text = log_path.read_text(encoding="utf-8")
+    assert "Initialized CLI runtime" in log_text
+    assert "Collected diagnostics" in log_text
+
+
+@pytest.mark.integration
+def test_cli_quiet_suppresses_stderr_progress(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_audio: FakeAudioProcessor,
+    fake_transcriber: FakeTranscriber,
+    fake_diarizer: FakeDiarizer,
+) -> None:
+    service = TranscriptionService(
+        audio=fake_audio,
+        transcriber=fake_transcriber,
+        diarizer=fake_diarizer,
+    )
+
+    def _build_fake_service(*_args: object, **_kwargs: object) -> TranscriptionService:
+        return service
+
+    monkeypatch.setattr(commands, "build_transcription_service", _build_fake_service)
+    audio_file = tmp_path / "quiet.mp3"
+    audio_file.write_bytes(b"mp3")
+    out_dir = tmp_path / "out"
+
+    runner = CliRunner()
+    result = runner.invoke(
+        cli,
+        ["-q", "run", str(audio_file), "--speakers", "2", "--output", str(out_dir)],
+    )
+    assert result.exit_code == 0, result.output
+    assert result.stderr == ""
+    assert (out_dir / "quiet" / "transcript.json").is_file()
+
+
+@pytest.mark.integration
+def test_cli_verbose_logs_traceback_to_log_file_on_domain_error(tmp_path: Path) -> None:
+    log_path = tmp_path / "error.log"
+    runner = CliRunner()
+    result = runner.invoke(
+        cli,
+        ["-v", "--log-file", str(log_path), "run", str(tmp_path / "missing.mp3")],
+    )
+    assert isinstance(result.exception, ArtifactNotFoundError)
+    log_text = log_path.read_text(encoding="utf-8")
+    assert "Command failed" in log_text
+    assert "ArtifactNotFoundError" in log_text

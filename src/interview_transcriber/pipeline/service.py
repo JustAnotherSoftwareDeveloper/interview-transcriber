@@ -1,9 +1,16 @@
-"""Core orchestration service for single-file, batch, and relabel workflows."""
+"""Core orchestration service for single-file, batch, and relabel workflows.
+
+Coordinates probing, 16 kHz mono decoding, ASR, optional local diarization,
+word-to-speaker alignment, output rendering, and preview clip extraction behind
+protocol ports so unit tests run deterministically without ML runtimes.
+"""
 
 from __future__ import annotations
 
+import logging
 import re
 import tempfile
+import time
 from contextlib import ExitStack
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -38,6 +45,8 @@ if TYPE_CHECKING:
         Transcriber,
     )
 
+logger = logging.getLogger(__name__)
+
 _UNSAFE_FILENAME_CHARS = re.compile(r"[^A-Za-z0-9._-]+")
 
 
@@ -56,6 +65,14 @@ class TranscriptionService:
         transcriber: Transcriber,
         diarizer: Diarizer | None = None,
     ) -> None:
+        """Wire audio, transcription, and optional diarization ports.
+
+        Args:
+            audio: Media probing, decoding, and clip-slicing port.
+            transcriber: Speech-to-text transcription port.
+            diarizer: Optional speaker diarization port; ``None`` disables
+                diarization even if requested in ``RunOptions``.
+        """
         self._audio = audio
         self._transcriber = transcriber
         self._diarizer = diarizer
@@ -68,10 +85,34 @@ class TranscriptionService:
         options: RunOptions,
         reporter: ProgressReporter | None = None,
     ) -> RunResult:
-        """Transcribe and optionally diarize a single audio or video file."""
+        """Transcribe and optionally diarize a single audio or video file.
+
+        Skips inference and returns the cached transcript when
+        ``output_dir/<stem>/transcript.json`` already exists and ``options.force``
+        is ``False``. Decodes into a scoped temporary directory that is always
+        cleaned up on exit.
+
+        Args:
+            audio_path: Path to an input audio or video recording.
+            output_dir: Root directory where ``<stem>/transcript.*`` files are
+                written, or ``None`` for in-memory / stdout-only execution.
+            options: Per-run transcription, diarization, and output settings.
+            reporter: Optional progress callback for human-readable milestones.
+
+        Returns:
+            ``RunResult`` containing written artifact paths and the resulting
+            ``Transcript``.
+
+        Raises:
+            ArtifactNotFoundError: If ``audio_path`` does not exist.
+            AudioError: If media probing, decoding, or clip slicing fails.
+            TranscriptionError: If Whisper inference fails.
+            DiarizationError: If local speaker diarization fails.
+        """
         if not audio_path.is_file():
             raise ArtifactNotFoundError(f"Audio file not found: {audio_path}")
 
+        run_started = time.perf_counter()
         target_dir = output_dir / audio_path.stem if output_dir is not None else None
         canonical_json = (
             target_dir / "transcript.json" if target_dir is not None else None
@@ -83,6 +124,11 @@ class TranscriptionService:
             and not options.force
         ):
             existing = load_transcript_json(canonical_json)
+            logger.info(
+                "Skipping %s; existing canonical transcript found at %s",
+                audio_path.name,
+                canonical_json,
+            )
             if reporter:
                 reporter.status(
                     f"Skipping {audio_path.name} (already exists at {canonical_json}; "
@@ -97,6 +143,13 @@ class TranscriptionService:
                 skipped=True,
             )
 
+        logger.info(
+            "Starting pipeline for %s (diarize=%s, speakers=%s, normalize=%s)",
+            audio_path.name,
+            options.diarize and self._diarizer is not None,
+            options.speakers,
+            options.normalize,
+        )
         if reporter:
             reporter.status(f"Probing {audio_path.name}...")
         info = self._audio.probe(audio_path)
@@ -156,6 +209,12 @@ class TranscriptionService:
                 speaker_names=options.speaker_names,
                 speaker_map=options.speaker_map,
             )
+            logger.debug(
+                "Aligned %d word(s) into %d turn(s) across %d speaker(s)",
+                len(labeled_words),
+                len(named_turns),
+                len(mapping),
+            )
 
             transcript = Transcript(
                 source_file=audio_path.name,
@@ -171,6 +230,8 @@ class TranscriptionService:
             samples: list[Path] = []
             if target_dir is not None:
                 formats_to_write = list(dict.fromkeys(options.formats))
+                # Always persist transcript.json so `transcribe relabel` can
+                # re-render all outputs later without re-running inference.
                 if OutputFormat.JSON not in formats_to_write:
                     formats_to_write.append(OutputFormat.JSON)
                 for fmt in formats_to_write:
@@ -187,6 +248,14 @@ class TranscriptionService:
                         )
                     )
 
+        logger.info(
+            "Finished %s in %.2fs (%d turn(s), %d artifact(s), %d sample(s))",
+            audio_path.name,
+            time.perf_counter() - run_started,
+            len(transcript.turns),
+            len(written),
+            len(samples),
+        )
         return RunResult(
             source_file=audio_path,
             output_dir=target_dir,
@@ -209,6 +278,7 @@ class TranscriptionService:
             if summary.speaker in seen:
                 continue
             seen.add(summary.speaker)
+            # Pick each speaker's longest turn and cap at 6s for fast voice ID.
             best_turn = max(
                 (t for t in transcript.turns if t.speaker == summary.speaker),
                 key=lambda t: t.end - t.start,
@@ -230,13 +300,28 @@ class TranscriptionService:
         options: RunOptions,
         reporter: ProgressReporter | None = None,
     ) -> tuple[RunResult, ...]:
-        """Batch-transcribe every supported audio/video file in ``input_dir``."""
+        """Batch-transcribe every supported audio or video file in ``input_dir``.
+
+        Args:
+            input_dir: Folder scanned non-recursively for supported media files.
+            output_dir: Root folder receiving per-recording output directories.
+            options: Per-run transcription, diarization, and output settings.
+            reporter: Optional progress callback for human-readable milestones.
+
+        Returns:
+            Tuple of ``RunResult`` records in sorted filename order.
+
+        Raises:
+            ArtifactNotFoundError: If ``input_dir`` is missing or contains no
+                supported media files.
+        """
         files = discover_media_files(input_dir)
         if not files:
             raise ArtifactNotFoundError(
                 f"No supported audio or video files found in {input_dir}. "
                 "Drop a recording into input/ or pass an explicit file path."
             )
+        logger.info("Starting batch run for %d file(s) in %s", len(files), input_dir)
         return tuple(
             self.transcribe_file(
                 media_file,
@@ -255,7 +340,25 @@ class TranscriptionService:
         speaker_map: Sequence[tuple[str, str]] = (),
         formats: Sequence[OutputFormat] | None = None,
     ) -> tuple[Transcript, tuple[Path, ...]]:
-        """Relabel speakers on an existing ``transcript.json`` and re-render outputs."""
+        """Relabel speakers on an existing ``transcript.json`` and re-render outputs.
+
+        When ``formats`` is omitted, regenerates every ``transcript.<ext>``
+        format currently present alongside ``transcript.json`` plus canonical
+        ``transcript.json``.
+
+        Args:
+            transcript_json: Path to an existing canonical ``transcript.json``.
+            speaker_names: Positional speaker names in first-seen order.
+            speaker_map: Explicit ``(source_label, target_name)`` rename pairs.
+            formats: Optional explicit list of output formats to regenerate.
+
+        Returns:
+            Two-tuple of ``(updated_transcript, written_paths)``.
+
+        Raises:
+            ArtifactNotFoundError: If ``transcript_json`` does not exist.
+            ConfigError: If ``transcript_json`` fails schema validation.
+        """
         original = load_transcript_json(transcript_json)
         updated = relabel_transcript(
             original,
@@ -280,4 +383,10 @@ class TranscriptionService:
             dest = out_dir / f"transcript.{fmt.value}"
             atomic_write_text(dest, render_transcript(updated, fmt))
             written.append(dest)
+        logger.info(
+            "Relabeled %s (%d turn(s), %d file(s) updated)",
+            transcript_json,
+            len(updated.turns),
+            len(written),
+        )
         return updated, tuple(written)

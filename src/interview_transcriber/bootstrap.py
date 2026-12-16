@@ -1,7 +1,12 @@
-"""Single explicit Composition Root wiring concrete adapters into domain services."""
+"""Single explicit Composition Root wiring concrete adapters into domain services.
+
+Centralizes dependency construction so CLI commands and tests never instantiate
+``ffmpeg``, ``faster-whisper``, or ``sherpa-onnx`` adapters directly.
+"""
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -21,10 +26,24 @@ if TYPE_CHECKING:
     from interview_transcriber.pipeline.protocols import ProgressReporter
     from interview_transcriber.shared.config import AppSettings
 
+logger = logging.getLogger(__name__)
+
 
 @dataclass(frozen=True, slots=True)
 class DiagnosticsReport:
-    """Environment health snapshot returned by the ``doctor`` command."""
+    """Environment readiness snapshot returned by the ``doctor`` command.
+
+    Attributes:
+        ffmpeg_path: Resolved ``ffmpeg`` binary path, or ``None`` if missing.
+        ffprobe_path: Resolved ``ffprobe`` binary path, or ``None`` if missing.
+        cuda_device_count: Number of CUDA GPUs visible to CTranslate2.
+        cuda_libs_loaded: Bundled NVIDIA CUDA shared libraries loaded via ctypes.
+        models_dir: Configured local directory for ONNX diarization weights.
+        segmentation_model_ready: Whether the segmentation ONNX file exists.
+        embedding_model_ready: Whether the speaker embedding ONNX file exists.
+        input_dir: Configured batch input directory.
+        output_dir: Configured transcript output directory.
+    """
 
     ffmpeg_path: str | None
     ffprobe_path: str | None
@@ -43,7 +62,26 @@ def build_transcription_service(
     enable_diarization: bool = True,
     reporter: ProgressReporter | None = None,
 ) -> TranscriptionService:
-    """Wire concrete ffmpeg, faster-whisper, and sherpa-onnx adapters."""
+    """Wire concrete ``ffmpeg``, ``faster-whisper``, and ``sherpa-onnx`` adapters.
+
+    ML backends are constructed lazily; model weights are only loaded or
+    downloaded when transcription or diarization actually executes.
+
+    Args:
+        settings: Validated runtime settings.
+        enable_diarization: Whether to wire the local ``sherpa-onnx`` diarizer.
+        reporter: Optional progress callback routed to ``stderr``.
+
+    Returns:
+        Configured ``TranscriptionService`` ready to process recordings.
+    """
+    logger.debug(
+        "Wiring TranscriptionService (model=%s, device=%s, compute=%s, diarize=%s)",
+        settings.model_dir or settings.model,
+        settings.device,
+        settings.compute_type,
+        enable_diarization,
+    )
     audio = FfmpegAudioProcessor()
     transcriber = FasterWhisperTranscriber(
         model=settings.model,
@@ -70,20 +108,32 @@ def build_transcription_service(
 
 
 def build_relabel_service() -> TranscriptionService:
-    """Wire a lightweight service for relabeling without loading ML backends."""
+    """Wire a lightweight service for relabeling without loading ML backends.
+
+    Returns:
+        ``TranscriptionService`` configured for pure JSON relabeling and
+        re-rendering.
+    """
     audio = FfmpegAudioProcessor()
     transcriber = FasterWhisperTranscriber()
     return TranscriptionService(audio=audio, transcriber=transcriber, diarizer=None)
 
 
 def collect_diagnostics(settings: AppSettings) -> DiagnosticsReport:
-    """Inspect system ffmpeg, CUDA devices/libs, and local diarization weights."""
+    """Inspect system ``ffmpeg``, CUDA devices/libs, and local diarization weights.
+
+    Args:
+        settings: Validated runtime settings supplying directory locations.
+
+    Returns:
+        Populated ``DiagnosticsReport`` snapshot.
+    """
     audio = FfmpegAudioProcessor()
     cuda_libs = preload_nvidia_cuda_libs()
     cuda_count = detect_cuda_devices()
     store = SherpaModelStore(settings.models_dir)
     paths = store.expected_paths()
-    return DiagnosticsReport(
+    report = DiagnosticsReport(
         ffmpeg_path=audio.ffmpeg_path(),
         ffprobe_path=audio.ffprobe_path(),
         cuda_device_count=cuda_count,
@@ -94,3 +144,10 @@ def collect_diagnostics(settings: AppSettings) -> DiagnosticsReport:
         input_dir=settings.input_dir,
         output_dir=settings.output_dir,
     )
+    logger.debug(
+        "Collected diagnostics (ffmpeg=%s, cuda_devices=%d, diarizer_ready=%s)",
+        bool(report.ffmpeg_path),
+        report.cuda_device_count,
+        report.segmentation_model_ready and report.embedding_model_ready,
+    )
+    return report

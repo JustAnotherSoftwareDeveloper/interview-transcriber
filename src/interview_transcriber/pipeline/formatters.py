@@ -1,7 +1,13 @@
-"""Renderers and canonical JSON persistence for diarized transcripts."""
+"""Transcript renderers and canonical Pydantic-validated JSON persistence.
+
+Converts immutable ``Transcript`` domain objects into Markdown, plain text,
+SubRip (``.srt``), WebVTT (``.vtt``), and schema-versioned canonical JSON
+artifacts used by the instant ``relabel`` workflow.
+"""
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, Field, ValidationError
@@ -22,6 +28,8 @@ from interview_transcriber.shared.errors import ArtifactNotFoundError, ConfigErr
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 
 class _WordSchema(BaseModel):
@@ -51,7 +59,14 @@ class _TranscriptDocument(BaseModel):
 
 
 def format_timestamp_hms(seconds: float) -> str:
-    """Format seconds as ``HH:MM:SS``."""
+    """Format non-negative seconds as ``HH:MM:SS``.
+
+    Args:
+        seconds: Audio offset in seconds; negative values clamp to ``0``.
+
+    Returns:
+        Zero-padded ``HH:MM:SS`` timestamp string.
+    """
     clamped = max(0, int(seconds))
     hours, remainder = divmod(clamped, 3600)
     minutes, secs = divmod(remainder, 60)
@@ -67,12 +82,28 @@ def _format_subtitle_ts(seconds: float, *, decimal_sep: str) -> str:
 
 
 def format_timestamp_srt(seconds: float) -> str:
-    """Format seconds as SRT timestamp ``HH:MM:SS,mmm``."""
+    """Format seconds as a SubRip (``.srt``) timestamp ``HH:MM:SS,mmm``.
+
+    Args:
+        seconds: Audio offset in seconds; negative values clamp to ``0``.
+
+    Returns:
+        SRT-formatted timestamp string using a comma millisecond separator.
+    """
+    # SubRip specification requires a comma before milliseconds.
     return _format_subtitle_ts(seconds, decimal_sep=",")
 
 
 def format_timestamp_vtt(seconds: float) -> str:
-    """Format seconds as WebVTT timestamp ``HH:MM:SS.mmm``."""
+    """Format seconds as a WebVTT (``.vtt``) timestamp ``HH:MM:SS.mmm``.
+
+    Args:
+        seconds: Audio offset in seconds; negative values clamp to ``0``.
+
+    Returns:
+        WebVTT-formatted timestamp string using a period millisecond separator.
+    """
+    # WebVTT specification requires a decimal point before milliseconds.
     return _format_subtitle_ts(seconds, decimal_sep=".")
 
 
@@ -82,6 +113,8 @@ def _chunk_turn_for_subtitles(
     max_chars: int = 110,
     max_duration: float = 7.0,
 ) -> list[tuple[float, float, str]]:
+    # Long conversational paragraphs overwhelm video players; split on word
+    # boundaries into <= 2-line captions (~110 chars, <= 7s per cue).
     if not turn.words or (
         len(turn.text) <= max_chars and (turn.end - turn.start) <= max_duration
     ):
@@ -107,7 +140,17 @@ def _chunk_turn_for_subtitles(
 
 
 def render_markdown(transcript: Transcript) -> str:
-    """Render a human-readable Markdown interview script."""
+    """Render a human-readable Markdown interview script.
+
+    Includes recording metadata, a per-speaker summary table, and timestamped
+    conversational turns.
+
+    Args:
+        transcript: Diarized transcript to render.
+
+    Returns:
+        UTF-8 Markdown document ending with a trailing newline.
+    """
     summaries = summarize_speakers(transcript.turns, max_quotes=1)
     lines: list[str] = [
         f"# Transcript: {transcript.source_file}",
@@ -147,7 +190,14 @@ def render_markdown(transcript: Transcript) -> str:
 
 
 def render_text(transcript: Transcript) -> str:
-    """Render a clean plain-text transcript."""
+    """Render a timestamped plain-text transcript.
+
+    Args:
+        transcript: Diarized transcript to render.
+
+    Returns:
+        Plain-text document with blank-line-separated speaker turns.
+    """
     lines = [
         f"[{format_timestamp_hms(turn.start)}] {turn.speaker}: {turn.text}"
         for turn in transcript.turns
@@ -156,7 +206,16 @@ def render_text(transcript: Transcript) -> str:
 
 
 def render_srt(transcript: Transcript) -> str:
-    """Render SubRip (.srt) subtitles with speaker prefixes."""
+    """Render SubRip (``.srt``) subtitles with speaker prefixes.
+
+    Long turns are automatically split on word boundaries into readable cues.
+
+    Args:
+        transcript: Diarized transcript to render.
+
+    Returns:
+        UTF-8 SRT subtitle text.
+    """
     blocks: list[str] = []
     index = 1
     for turn in transcript.turns:
@@ -171,7 +230,16 @@ def render_srt(transcript: Transcript) -> str:
 
 
 def render_vtt(transcript: Transcript) -> str:
-    """Render WebVTT (.vtt) subtitles with speaker voice tags."""
+    """Render WebVTT (``.vtt``) subtitles using ``<v Speaker>`` voice tags.
+
+    Long turns are automatically split on word boundaries into readable cues.
+
+    Args:
+        transcript: Diarized transcript to render.
+
+    Returns:
+        UTF-8 WebVTT subtitle document starting with the ``WEBVTT`` header.
+    """
     blocks: list[str] = ["WEBVTT"]
     for turn in transcript.turns:
         for start, end, text in _chunk_turn_for_subtitles(turn):
@@ -183,7 +251,14 @@ def render_vtt(transcript: Transcript) -> str:
 
 
 def render_json(transcript: Transcript) -> str:
-    """Serialize ``transcript`` to canonical JSON."""
+    """Serialize ``transcript`` to canonical schema-versioned JSON.
+
+    Args:
+        transcript: Diarized transcript to serialize.
+
+    Returns:
+        Pretty-printed JSON string ending with a trailing newline.
+    """
     doc = _TranscriptDocument(
         source_file=transcript.source_file,
         language=transcript.language,
@@ -214,7 +289,15 @@ def render_json(transcript: Transcript) -> str:
 
 
 def render_transcript(transcript: Transcript, fmt: OutputFormat) -> str:
-    """Dispatch rendering for the requested ``OutputFormat``."""
+    """Dispatch rendering for the requested ``OutputFormat``.
+
+    Args:
+        transcript: Diarized transcript to render.
+        fmt: Target output format enum value.
+
+    Returns:
+        Rendered UTF-8 text payload for ``fmt``.
+    """
     match fmt:
         case OutputFormat.MD:
             return render_markdown(transcript)
@@ -229,7 +312,21 @@ def render_transcript(transcript: Transcript, fmt: OutputFormat) -> str:
 
 
 def load_transcript_json(path: Path) -> Transcript:
-    """Load and validate a canonical ``transcript.json`` artifact."""
+    """Load and validate a canonical ``transcript.json`` artifact from disk.
+
+    Validates the JSON document at the boundary via Pydantic before converting
+    it into an immutable ``Transcript`` domain object.
+
+    Args:
+        path: Path to an existing ``transcript.json`` file.
+
+    Returns:
+        Validated ``Transcript`` instance.
+
+    Raises:
+        ArtifactNotFoundError: If ``path`` does not exist.
+        ConfigError: If the file contains invalid JSON or fails schema validation.
+    """
     if not path.is_file():
         raise ArtifactNotFoundError(
             f"Transcript JSON not found at {path}. Run 'transcribe run' first."
@@ -258,6 +355,7 @@ def load_transcript_json(path: Path) -> Transcript:
         )
         for t in doc.turns
     )
+    logger.debug("Loaded transcript JSON %s (%d turns)", path, len(turns))
     return Transcript(
         source_file=doc.source_file,
         language=doc.language,
@@ -275,7 +373,16 @@ def relabel_transcript(
     speaker_names: Sequence[str] = (),
     speaker_map: Sequence[tuple[str, str]] = (),
 ) -> Transcript:
-    """Return a new ``Transcript`` with updated speaker labels."""
+    """Return a copy of ``transcript`` with updated speaker labels.
+
+    Args:
+        transcript: Source immutable transcript.
+        speaker_names: Optional positional speaker names in first-seen order.
+        speaker_map: Optional explicit ``(source_label, target_name)`` renames.
+
+    Returns:
+        New ``Transcript`` preserving all timestamps and word metadata.
+    """
     remapped_turns, updated_map = apply_speaker_names(
         transcript.turns,
         speaker_names=speaker_names,

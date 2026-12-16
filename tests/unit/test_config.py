@@ -51,3 +51,16 @@ def test_invalid_toml_raises_config_error(tmp_path: Path) -> None:
 
     with pytest.raises(ConfigError, match="Failed to parse config file"):
         load_settings(env_file=None, config_path=bad_toml)
+
+
+@pytest.mark.unit
+def test_log_level_normalizes_and_rejects_invalid_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TRANSCRIBER_LOG_LEVEL", "debug")
+    settings = load_settings(env_file=None)
+    assert settings.log_level == "DEBUG"
+
+    monkeypatch.setenv("TRANSCRIBER_LOG_LEVEL", "noisy")
+    with pytest.raises(ConfigError, match="Unsupported log_level"):
+        load_settings(env_file=None)

@@ -103,6 +103,13 @@ uv run transcribe run interview.mp3 --speakers 2 --format json --output - | jq '
 
 # Fully offline run with a pre-downloaded local CTranslate2 Whisper directory
 uv run transcribe run interview.mp3 --speakers 2 --model-dir /path/to/faster-whisper-large-v3
+
+# Verbose diagnostic logs (stderr) and/or persistent debug log file
+uv run transcribe -v run interview.mp3 --speakers 2
+uv run transcribe --log-file run.log run interview.mp3 --speakers 2
+
+# Quiet mode (suppress non-error progress output on stderr)
+uv run transcribe -q run interview.mp3 --speakers 2
 ```
 
 ## Configuration

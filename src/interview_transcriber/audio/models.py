@@ -1,4 +1,4 @@
-"""Immutable metadata describing a probed audio or video file."""
+"""Immutable metadata model describing a probed audio or video file."""
 
 from __future__ import annotations
 
@@ -11,7 +11,16 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True)
 class AudioInfo:
-    """Probed properties of an input media file."""
+    """Probed properties of an input media file.
+
+    Attributes:
+        path: Resolved absolute path to the probed media file.
+        duration_seconds: Non-negative container or stream duration in seconds.
+        sample_rate: Audio sample rate in Hz, or ``None`` if unreported.
+        channels: Audio channel count, or ``None`` if unreported.
+        codec: Primary audio codec name (for example ``mp3`` or ``aac``), or
+            ``None`` if unreported.
+    """
 
     path: Path
     duration_seconds: float

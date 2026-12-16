@@ -1,4 +1,4 @@
-"""Module entrypoint for ``python -m interview_transcriber``."""
+"""Module entry point enabling ``python -m interview_transcriber``."""
 
 from __future__ import annotations
 

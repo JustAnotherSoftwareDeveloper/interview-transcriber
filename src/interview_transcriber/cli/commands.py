@@ -1,8 +1,13 @@
-"""Thin Click command handlers delegating all work to domain services."""
+"""Thin Click command handlers delegating all business logic to domain services.
+
+Contains argument parsers and Click command definitions for ``run``, ``relabel``,
+``models`` (``fetch`` / ``status``), and ``doctor``.
+"""
 
 from __future__ import annotations
 
 import json
+import logging
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -38,11 +43,27 @@ if TYPE_CHECKING:
     from interview_transcriber.cli.runtime import CliRuntime
     from interview_transcriber.pipeline.models import RunResult
 
+logger = logging.getLogger(__name__)
+
 ALL_FORMATS: tuple[OutputFormat, ...] = tuple(OutputFormat)
 
 
 def parse_formats(raw_formats: Sequence[str]) -> tuple[OutputFormat, ...]:
-    """Parse repeatable/comma-separated format flags into OutputFormat values."""
+    """Parse repeatable or comma-separated format flags into ``OutputFormat`` values.
+
+    Preserves input order while deduplicating entries and expands the special
+    ``all`` token to every supported ``OutputFormat``.
+
+    Args:
+        raw_formats: Raw CLI ``--format`` values (e.g. ``("md,srt", "json")``).
+
+    Returns:
+        Non-empty tuple of ``OutputFormat`` values (defaults to
+        ``DEFAULT_OUTPUT_FORMATS`` when ``raw_formats`` is empty).
+
+    Raises:
+        ConfigError: If any token does not match a known format or ``all``.
+    """
     if not raw_formats:
         return DEFAULT_OUTPUT_FORMATS
     parsed: list[OutputFormat] = []
@@ -65,14 +86,31 @@ def parse_formats(raw_formats: Sequence[str]) -> tuple[OutputFormat, ...]:
 
 
 def parse_speaker_names(raw: str | None) -> tuple[str, ...]:
-    """Split a comma-separated speaker list such as ``Interviewer,Grandpa``."""
+    """Split a comma-separated speaker list such as ``Interviewer,Guest``.
+
+    Args:
+        raw: Optional comma-separated string from ``--names``.
+
+    Returns:
+        Tuple of stripped, non-empty speaker display names.
+    """
     if not raw:
         return ()
     return tuple(part.strip() for part in raw.split(",") if part.strip())
 
 
 def parse_speaker_map(pairs: Sequence[str]) -> tuple[tuple[str, str], ...]:
-    """Parse repeatable ``SOURCE=TARGET`` speaker mapping options."""
+    """Parse repeatable ``SOURCE=TARGET`` speaker mapping options.
+
+    Args:
+        pairs: Sequence of ``KEY=VALUE`` strings from ``--map``.
+
+    Returns:
+        Ordered tuple of ``(source_label, target_name)`` pairs.
+
+    Raises:
+        ConfigError: If an entry lacks ``=`` or has an empty key or value.
+    """
     result: list[tuple[str, str]] = []
     for pair in pairs:
         if "=" not in pair:
@@ -91,6 +129,8 @@ def parse_speaker_map(pairs: Sequence[str]) -> tuple[tuple[str, str], ...]:
 
 
 def _print_speaker_preview(runtime: CliRuntime, result: RunResult) -> None:
+    if runtime.quiet:
+        return
     summaries = summarize_speakers(result.transcript.turns, max_quotes=2)
     if not summaries:
         runtime.err.print("[yellow]No speech segments detected.[/yellow]")
@@ -250,7 +290,33 @@ def run_cmd(
     threshold: float | None,
     force: bool,
 ) -> None:
-    """Transcribe and diarize a single file or batch-process input/."""
+    """Transcribe and diarize a single file or batch-process ``input/``.
+
+    Args:
+        runtime: Active CLI runtime owning separated ``stdout``/``stderr``.
+        audio_path: Optional recording path; omits to batch-process ``input/``.
+        speakers: Exact participant count hint, or ``None`` for auto-clustering.
+        speaker_names: Optional comma-separated names in first-seen order.
+        speaker_maps: Repeatable ``SRC=NAME`` speaker rename mappings.
+        no_diarize: Skip diarization for single-speaker recordings.
+        normalize: Apply ffmpeg EBU R128 loudness normalization during decode.
+        export_samples: Export a short WAV sample clip per detected speaker.
+        formats: Repeatable or comma-separated output format names.
+        output_target: Output directory path, or ``-`` to write to ``stdout``.
+        model: Whisper model override.
+        model_dir: Local pre-downloaded CTranslate2 model directory override.
+        device: Inference device override (``auto``, ``cuda``, or ``cpu``).
+        compute_type: CTranslate2 compute type override.
+        language: ISO 639-1 language override, or empty string to auto-detect.
+        initial_prompt: Optional ASR vocabulary prompt.
+        merge_gap: Maximum silence gap in seconds merged within one turn.
+        threshold: Clustering threshold used when ``speakers`` is omitted.
+        force: Overwrite existing transcripts instead of skipping.
+
+    Raises:
+        ConfigError: If ``--output -`` is requested without an explicit
+            ``audio_path`` or if format/mapping flags are invalid.
+    """
     settings = load_settings(
         overrides={
             "model": model,
@@ -305,10 +371,11 @@ def run_cmd(
             sys.stdout.write(render_transcript(result.transcript, parsed_formats[0]))
             return
         _print_speaker_preview(runtime, result)
-        for written in result.written_files:
-            runtime.err.print(f"[green]✓[/green] Wrote {written}")
-        for sample in result.sample_files:
-            runtime.err.print(f"[blue]♪[/blue] Sample {sample}")
+        if not runtime.quiet:
+            for written in result.written_files:
+                runtime.err.print(f"[green]✓[/green] Wrote {written}")
+            for sample in result.sample_files:
+                runtime.err.print(f"[blue]♪[/blue] Sample {sample}")
         return
 
     batch_out = Path(output_target) if output_target else settings.output_dir
@@ -320,8 +387,9 @@ def run_cmd(
     )
     for item in results:
         _print_speaker_preview(runtime, item)
-        for written in item.written_files:
-            runtime.err.print(f"[green]✓[/green] Wrote {written}")
+        if not runtime.quiet:
+            for written in item.written_files:
+                runtime.err.print(f"[green]✓[/green] Wrote {written}")
 
 
 @click.command(
@@ -363,7 +431,18 @@ def relabel_cmd(
     speaker_maps: tuple[str, ...],
     formats: tuple[str, ...],
 ) -> None:
-    """Relabel speaker IDs on a saved transcript.json."""
+    """Relabel speaker IDs on a saved ``transcript.json`` and re-render outputs.
+
+    Args:
+        runtime: Active CLI runtime.
+        transcript_json: Path to an existing canonical ``transcript.json``.
+        speaker_names: Optional comma-separated names in first-seen order.
+        speaker_maps: Repeatable ``SRC=NAME`` speaker rename mappings.
+        formats: Optional subset of output formats to regenerate.
+
+    Raises:
+        ConfigError: If neither ``--names`` nor ``--map`` is provided.
+    """
     parsed_names = parse_speaker_names(speaker_names)
     parsed_map = parse_speaker_map(speaker_maps)
     if not parsed_names and not parsed_map:
@@ -377,17 +456,18 @@ def relabel_cmd(
         speaker_map=parsed_map,
         formats=parsed_formats,
     )
-    runtime.err.print(
-        f"[green]✓[/green] Relabeled {len(updated.turns)} turns "
-        f"({dict(updated.speaker_map)})."
-    )
-    for path in written:
-        runtime.err.print(f"[green]✓[/green] Updated {path}")
+    if not runtime.quiet:
+        runtime.err.print(
+            f"[green]✓[/green] Relabeled {len(updated.turns)} turns "
+            f"({dict(updated.speaker_map)})."
+        )
+        for path in written:
+            runtime.err.print(f"[green]✓[/green] Updated {path}")
 
 
 @click.group("models", help="Manage local token-free sherpa-onnx diarization models.")
 def models_group() -> None:
-    """Model cache subcommands."""
+    """Manage local token-free ``sherpa-onnx`` diarization model weights."""
 
 
 @models_group.command("fetch", help="Download diarization ONNX models from GitHub.")
@@ -399,25 +479,44 @@ def models_group() -> None:
 )
 @click.pass_obj
 def models_fetch_cmd(runtime: CliRuntime, force: bool) -> None:
-    """Download segmentation and English WeSpeaker ONNX models."""
+    """Download segmentation and English WeSpeaker ONNX models.
+
+    Args:
+        runtime: Active CLI runtime.
+        force: Re-download models even when already cached locally.
+    """
     settings = load_settings()
     store = SherpaModelStore(settings.models_dir)
     paths = store.fetch(force=force, reporter=ConsoleProgressReporter(runtime))
-    runtime.err.print(
-        f"[green]✓[/green] Segmentation model: {paths.segmentation_model}"
-    )
-    runtime.err.print(f"[green]✓[/green] Embedding model:    {paths.embedding_model}")
+    if not runtime.quiet:
+        runtime.err.print(
+            f"[green]✓[/green] Segmentation model: {paths.segmentation_model}"
+        )
+        runtime.err.print(
+            f"[green]✓[/green] Embedding model:    {paths.embedding_model}"
+        )
 
 
 @models_group.command("status", help="Show local diarization model paths and status.")
 @click.pass_obj
 def models_status_cmd(runtime: CliRuntime) -> None:
-    """Report whether diarization models are downloaded."""
+    """Report whether diarization models are present in the local cache.
+
+    Exits with ``ExitCode.MISSING_DEPENDENCY`` when either ONNX model is absent.
+
+    Args:
+        runtime: Active CLI runtime.
+    """
     settings = load_settings()
     store = SherpaModelStore(settings.models_dir)
     paths = store.expected_paths()
     seg_ok = paths.segmentation_model.is_file()
     emb_ok = paths.embedding_model.is_file()
+    logger.debug(
+        "Model cache status (segmentation=%s, embedding=%s)",
+        seg_ok,
+        emb_ok,
+    )
     runtime.out.print(f"Models directory: {settings.models_dir.resolve()}")
     runtime.out.print(
         f"  segmentation: {'READY' if seg_ok else 'MISSING'} "
@@ -437,7 +536,15 @@ def models_status_cmd(runtime: CliRuntime) -> None:
 @click.option("--json", "as_json", is_flag=True, default=False, help="Emit JSON.")
 @click.pass_obj
 def doctor_cmd(runtime: CliRuntime, as_json: bool) -> None:
-    """Inspect local prerequisites and report readiness."""
+    """Inspect local prerequisites and report environment readiness.
+
+    Exits with ``ExitCode.MISSING_DEPENDENCY`` in human mode when ``ffmpeg`` or
+    ``ffprobe`` is missing.
+
+    Args:
+        runtime: Active CLI runtime.
+        as_json: Emit machine-readable JSON to ``stdout`` instead of prose.
+    """
     settings = load_settings()
     report = collect_diagnostics(settings)
     payload = {

@@ -1,4 +1,9 @@
-"""Domain exception hierarchy for interview-transcriber."""
+"""Domain exception hierarchy for ``interview-transcriber``.
+
+All expected configuration, filesystem, audio-decoding, model-download, and
+inference errors inherit from ``TranscriberError`` so the CLI boundary can map
+them to predictable ``ExitCode`` values without leaking raw tracebacks.
+"""
 
 from __future__ import annotations
 
@@ -8,28 +13,28 @@ class TranscriberError(Exception):
 
 
 class ConfigError(TranscriberError):
-    """Invalid CLI flags, environment settings, or TOML configuration."""
+    """Raised when CLI flags, environment settings, or TOML config are invalid."""
 
 
 class DependencyMissingError(TranscriberError):
-    """Required system binary (e.g. ffmpeg) or local model asset is missing."""
+    """Raised when a required binary (such as ``ffmpeg``) or model file is absent."""
 
 
 class AudioError(TranscriberError):
-    """Audio file cannot be probed, decoded, or sliced."""
+    """Raised when an audio or video file cannot be probed, decoded, or sliced."""
 
 
 class ModelDownloadError(TranscriberError):
-    """Failed to download or verify local diarization models."""
+    """Raised when downloading or extracting local diarization weights fails."""
 
 
 class TranscriptionError(TranscriberError):
-    """Speech-to-text inference failed."""
+    """Raised when speech-to-text model loading or inference fails."""
 
 
 class DiarizationError(TranscriberError):
-    """Speaker diarization failed."""
+    """Raised when local speaker diarization fails."""
 
 
 class ArtifactNotFoundError(TranscriberError):
-    """Expected input file or transcript artifact was not found."""
+    """Raised when an input recording, directory, or transcript JSON is missing."""

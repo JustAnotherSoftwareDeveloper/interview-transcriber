@@ -1,4 +1,9 @@
-"""Pure word-to-speaker alignment, turn merging, and speaker summaries."""
+"""Pure word-to-speaker alignment, turn merging, and speaker summaries.
+
+All functions in this module are deterministic and side-effect-free, operating
+exclusively on immutable domain dataclasses so they can be tested directly
+without mocks or ML backends.
+"""
 
 from __future__ import annotations
 
@@ -17,6 +22,9 @@ if TYPE_CHECKING:
 
     from interview_transcriber.pipeline.models import RawSegment, SpeakerSpan
 
+# Whisper tokenizers occasionally split contractions ("n't", "'s") or closing
+# punctuation into standalone word items; attach these to the preceding word
+# without inserting an extra space.
 _ATTACH_LEFT_PUNCT = re.compile(r"^[,.;:!?\)\]\}%']|^(?:n't|'s|'re|'ve|'ll|'d|'m)\b")
 _MULTI_SPACE = re.compile(r"\s+")
 DEFAULT_SPEAKER = "SPEAKER_00"
@@ -49,6 +57,8 @@ def _pick_speaker(start: float, end: float, spans: Sequence[SpeakerSpan]) -> str
     if best_speaker is not None:
         return best_speaker
 
+    # Words near VAD boundaries can land in narrow gaps between diarizer spans;
+    # fall back to whichever span boundary is closest to the word's midpoint.
     midpoint = (start + end) / 2.0
     nearest = min(spans, key=lambda s: _distance_to_span(midpoint, s))
     return nearest.speaker_id
@@ -58,7 +68,21 @@ def assign_speakers_to_words(
     segments: Sequence[RawSegment],
     spans: Sequence[SpeakerSpan],
 ) -> tuple[LabeledWord, ...]:
-    """Assign every recognized word to the best matching diarization speaker span."""
+    """Assign each recognized word to the best-matching diarization speaker span.
+
+    Matches by maximum temporal overlap first, falling back to the nearest span
+    to the word midpoint when a word falls inside an unattributed gap. When a
+    segment lacks word-level timestamps, synthesizes a single word covering the
+    entire segment; when ``spans`` is empty (single-speaker mode), assigns
+    ``DEFAULT_SPEAKER``.
+
+    Args:
+        segments: Ordered raw ASR segments from a transcription backend.
+        spans: Diarization speaker intervals, or empty when diarization is off.
+
+    Returns:
+        Ordered tuple of ``LabeledWord`` items (blank tokens excluded).
+    """
     labeled: list[LabeledWord] = []
     for segment in segments:
         if segment.words:
@@ -68,6 +92,7 @@ def assign_speakers_to_words(
                 speaker = _pick_speaker(word.start, word.end, spans)
                 labeled.append(LabeledWord(speaker=speaker, word=word))
         elif segment.text.strip():
+            # Degrade gracefully when a backend omits per-word timestamps.
             synthetic = Word(
                 text=segment.text.strip(),
                 start=segment.start,
@@ -79,7 +104,14 @@ def assign_speakers_to_words(
 
 
 def join_words_text(words: Sequence[Word]) -> str:
-    """Join word tokens into clean prose without stray spaces before punctuation."""
+    """Join word tokens into clean prose without stray spaces before punctuation.
+
+    Args:
+        words: Ordered sequence of recognized ``Word`` tokens.
+
+    Returns:
+        Normalized prose string with collapsed whitespace.
+    """
     parts: list[str] = []
     for word in words:
         token = word.text.strip()
@@ -99,7 +131,18 @@ def merge_speaker_turns(
     *,
     merge_gap_seconds: float = 1.5,
 ) -> tuple[SpeakerTurn, ...]:
-    """Merge consecutive words from the same speaker into readable dialogue turns."""
+    """Merge consecutive words from the same speaker into readable dialogue turns.
+
+    Starts a new turn whenever the speaker changes or the silence gap between
+    consecutive words exceeds ``merge_gap_seconds``.
+
+    Args:
+        labeled_words: Time-ordered speaker-labeled words.
+        merge_gap_seconds: Maximum pause in seconds bridged within one turn.
+
+    Returns:
+        Ordered tuple of merged ``SpeakerTurn`` objects.
+    """
     if not labeled_words:
         return ()
 
@@ -143,7 +186,21 @@ def apply_speaker_names(
     speaker_names: Sequence[str] = (),
     speaker_map: Sequence[tuple[str, str]] = (),
 ) -> tuple[tuple[SpeakerTurn, ...], tuple[tuple[str, str], ...]]:
-    """Remap speaker IDs using ordered names and/or explicit key-value mappings."""
+    """Remap speaker IDs using positional names and/or explicit key-value mappings.
+
+    Positional ``speaker_names`` are assigned first in order of first appearance;
+    explicit ``speaker_map`` pairs are applied second and may target either the
+    original cluster ID or a label already assigned by ``speaker_names``.
+
+    Args:
+        turns: Ordered speaker turns to relabel.
+        speaker_names: Positional display names matching first-seen speaker order.
+        speaker_map: Explicit ``(source_label, target_name)`` rename pairs.
+
+    Returns:
+        Two-tuple of ``(remapped_turns, mapping_pairs)`` where ``mapping_pairs``
+        records ``(original_speaker_id, resolved_name)`` in first-seen order.
+    """
     ordered_ids: list[str] = []
     seen: set[str] = set()
     for turn in turns:
@@ -158,6 +215,8 @@ def apply_speaker_names(
             resolved[ordered_ids[idx]] = cleaned
 
     explicit = {k.strip(): v.strip() for k, v in speaker_map if k.strip() and v.strip()}
+    # Apply explicit --map entries after positional --names so users can either
+    # target raw SPEAKER_00 IDs or refine an already-labeled transcript.
     for source_id, current_name in list(resolved.items()):
         if source_id in explicit:
             resolved[source_id] = explicit[source_id]
@@ -184,7 +243,21 @@ def summarize_speakers(
     max_quotes: int = 3,
     max_quote_chars: int = 120,
 ) -> tuple[SpeakerSummary, ...]:
-    """Compute per-speaker speaking totals and representative quotes."""
+    """Compute per-speaker speaking totals and representative identification quotes.
+
+    Prefers substantive turns (at least 25 characters) when selecting preview
+    quotes so filler interjections such as ``"Yeah."`` do not obscure who is
+    speaking, falling back to all turns if a speaker only has brief utterances.
+
+    Args:
+        turns: Ordered conversational speaker turns.
+        max_quotes: Maximum number of sample quotes retained per speaker.
+        max_quote_chars: Maximum character length per quote before ellipsis
+            truncation.
+
+    Returns:
+        Tuple of ``SpeakerSummary`` entries ordered by first appearance.
+    """
     order: list[str] = []
     grouped: dict[str, list[SpeakerTurn]] = {}
     for turn in turns:
@@ -198,6 +271,7 @@ def summarize_speakers(
         speaker_turns = grouped[speaker]
         total_seconds = sum(max(0.0, t.end - t.start) for t in speaker_turns)
         # Prefer substantive turns (>= 25 chars) so quotes identify each voice
+        # rather than printing short backchannels like "uh-huh" or "yeah".
         substantive = [t for t in speaker_turns if len(t.text) >= 25]
         quote_source = substantive if substantive else speaker_turns
         quotes: list[tuple[float, str]] = []
