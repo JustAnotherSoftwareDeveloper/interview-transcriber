@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 from typing import TYPE_CHECKING
 
@@ -11,6 +12,7 @@ from click.testing import CliRunner
 from interview_transcriber.cli import commands
 from interview_transcriber.cli.app import cli
 from interview_transcriber.pipeline.service import TranscriptionService
+from interview_transcriber.pipeline.whisper_adapter import preload_nvidia_cuda_libs
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -102,3 +104,14 @@ def test_cli_doctor_json_emits_valid_payload() -> None:
     payload = json.loads(result.output)
     assert "ffmpeg" in payload
     assert "cuda_devices" in payload
+
+
+@pytest.mark.unit
+def test_preload_nvidia_cuda_libs_handles_missing_nvidia_namespace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _raise_missing(_name: str) -> None:
+        raise ModuleNotFoundError("No module named 'nvidia'")
+
+    monkeypatch.setattr(importlib.util, "find_spec", _raise_missing)
+    assert preload_nvidia_cuda_libs() == ()

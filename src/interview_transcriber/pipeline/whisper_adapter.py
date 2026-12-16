@@ -31,7 +31,10 @@ def preload_nvidia_cuda_libs() -> tuple[str, ...]:
     """Preload pip/uv-installed NVIDIA CUDA 12 shared libs for CTranslate2."""
     loaded: list[str] = []
     for pkg_name, lib_names in _CUDA_LIB_PACKAGES:
-        spec = importlib.util.find_spec(pkg_name)
+        try:
+            spec = importlib.util.find_spec(pkg_name)
+        except ModuleNotFoundError:
+            continue
         if spec is None or not spec.submodule_search_locations:
             continue
         for location in spec.submodule_search_locations:
@@ -148,9 +151,28 @@ class FasterWhisperTranscriber:
     ) -> TranscriptionOutput:
         """Transcribe ``wav_path`` with Silero VAD and word-level timestamps."""
         model = self._get_model()
+        np_mod: Any = importlib.import_module("numpy")
+        sf_mod: Any = importlib.import_module("soundfile")
         try:
+            audio_data, sample_rate = sf_mod.read(str(wav_path), dtype="float32")
+        except Exception as exc:
+            raise TranscriptionError(
+                f"Failed reading WAV audio {wav_path.name}: {exc}"
+            ) from exc
+
+        if int(sample_rate) != 16000:
+            raise TranscriptionError(
+                f"Expected 16000 Hz audio for Whisper, got {sample_rate} Hz."
+            )
+        samples: Any = np_mod.asarray(audio_data, dtype=np_mod.float32)
+        if samples.ndim > 1:
+            samples = samples[:, 0]
+        samples = np_mod.ascontiguousarray(samples, dtype=np_mod.float32)
+
+        try:
+            # Pass decoded float32 PCM directly to bypass PyAV incompatibilities
             segments_iter, info = model.transcribe(
-                str(wav_path),
+                samples,
                 language=language or None,
                 initial_prompt=initial_prompt or None,
                 beam_size=self._beam_size,
