@@ -1,0 +1,49 @@
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Drop-in media, transcripts, and downloaded model weights (keep empty dirs)
+input/*
+!input/.gitkeep
+output/*
+!output/.gitkeep
+models/*
+!models/.gitkeep
+
+# Blanket guard against committing personal recordings or subtitles anywhere
+*.mp3
+*.wav
+*.m4a
+*.flac
+*.ogg
+*.opus
+*.aac
+*.wma
+*.mp4
+*.mkv
+*.mov
+*.webm
+*.srt
+*.vtt
+
+# Python & tooling caches
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
+dist/
+build/
+*.egg-info/
+
+# Editor / OS noise
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
