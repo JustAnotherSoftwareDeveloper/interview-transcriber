@@ -17,7 +17,6 @@ import click
 from interview_transcriber import __version__
 from interview_transcriber.cli.commands import (
     doctor_cmd,
-    models_group,
     relabel_cmd,
     run_cmd,
 )
@@ -68,12 +67,14 @@ class _LoggingGroup(click.Group):
     cls=_LoggingGroup,
     context_settings={"help_option_names": ["-h", "--help"]},
     help=(
-        "Local, token-free CLI for transcribing and diarizing multi-speaker "
-        "interviews.\n\n"
-        "Quick start:\n\n"
-        "  uv run transcribe doctor\n\n"
-        "  uv run transcribe models fetch\n\n"
-        "  uv run transcribe run path/to/interview.mp3 --speakers 2"
+        "Local CLI powered by WhisperX for transcribing, force-aligning, and "
+        "diarizing multi-speaker interviews.\n\n"
+        "Quick start (see SETUP.md for Hugging Face token setup):\n\n"
+        "  uv run transcribe doctor --verify-hf\n\n"
+        "  uv run transcribe run path/to/interview.mp3 "
+        "--speakers 2 --export-samples\n\n"
+        "  uv run transcribe relabel output/interview/transcript.json "
+        '--map SPEAKER_00="Interviewer" --map SPEAKER_01="Guest"'
     ),
 )
 @click.version_option(version=__version__, prog_name="interview-transcriber")
@@ -137,7 +138,6 @@ def cli(
 
 cli.add_command(run_cmd)
 cli.add_command(relabel_cmd)
-cli.add_command(models_group)
 cli.add_command(doctor_cmd)
 
 

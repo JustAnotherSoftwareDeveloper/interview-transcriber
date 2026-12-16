@@ -1,7 +1,7 @@
 """Thin Click command handlers delegating all business logic to domain services.
 
 Contains argument parsers and Click command definitions for ``run``, ``relabel``,
-``models`` (``fetch`` / ``status``), and ``doctor``.
+and ``doctor``.
 """
 
 from __future__ import annotations
@@ -28,7 +28,6 @@ from interview_transcriber.pipeline.formatters import (
     format_timestamp_hms,
     render_transcript,
 )
-from interview_transcriber.pipeline.model_store import SherpaModelStore
 from interview_transcriber.pipeline.models import (
     DEFAULT_OUTPUT_FORMATS,
     OutputFormat,
@@ -128,6 +127,38 @@ def parse_speaker_map(pairs: Sequence[str]) -> tuple[tuple[str, str], ...]:
     return tuple(result)
 
 
+def validate_speaker_bounds(
+    *,
+    speakers: int | None,
+    min_speakers: int | None,
+    max_speakers: int | None,
+) -> None:
+    """Ensure exact and ranged speaker hints do not contradict each other.
+
+    Args:
+        speakers: Exact speaker count, if specified.
+        min_speakers: Minimum speaker bound, if specified.
+        max_speakers: Maximum speaker bound, if specified.
+
+    Raises:
+        ConfigError: If ``speakers`` is combined with min/max bounds or if
+            ``min_speakers > max_speakers``.
+    """
+    if speakers is not None and (min_speakers is not None or max_speakers is not None):
+        raise ConfigError(
+            "Do not combine --speakers with --min-speakers or --max-speakers."
+        )
+    if (
+        min_speakers is not None
+        and max_speakers is not None
+        and min_speakers > max_speakers
+    ):
+        raise ConfigError(
+            f"--min-speakers ({min_speakers}) cannot exceed "
+            f"--max-speakers ({max_speakers})."
+        )
+
+
 def _print_speaker_preview(runtime: CliRuntime, result: RunResult) -> None:
     if runtime.quiet:
         return
@@ -148,12 +179,13 @@ def _print_speaker_preview(runtime: CliRuntime, result: RunResult) -> None:
 @click.command(
     "run",
     help=(
-        "Transcribe and diarize one audio/video file or all files in input/.\n\n"
+        "Transcribe, force-align, and diarize one audio/video file or all "
+        "files in input/.\n\n"
         "Examples:\n\n"
         "  uv run transcribe run --speakers 2\n\n"
-        "  uv run transcribe run interview.mp3 --speakers 2 --normalize\n\n"
-        "  uv run transcribe run interview.mp3 --speakers 2 "
-        '--names "Interviewer,Guest"\n\n'
+        "  uv run transcribe run interview.mp3 --speakers 3 --normalize "
+        "--export-samples\n\n"
+        "  uv run transcribe run interview.mp3 --min-speakers 2 --max-speakers 4\n\n"
         "  uv run transcribe run interview.mp3 --format json --output - | jq ."
     ),
 )
@@ -167,6 +199,18 @@ def _print_speaker_preview(runtime: CliRuntime, result: RunResult) -> None:
     type=click.IntRange(min=1),
     default=None,
     help="Exact number of speakers (improves diarization accuracy when known).",
+)
+@click.option(
+    "--min-speakers",
+    type=click.IntRange(min=1),
+    default=None,
+    help="Minimum speaker count hint when --speakers is omitted.",
+)
+@click.option(
+    "--max-speakers",
+    type=click.IntRange(min=1),
+    default=None,
+    help="Maximum speaker count hint when --speakers is omitted.",
 )
 @click.option(
     "--names",
@@ -186,7 +230,13 @@ def _print_speaker_preview(runtime: CliRuntime, result: RunResult) -> None:
     "--no-diarize",
     is_flag=True,
     default=False,
-    help="Disable speaker diarization (single-speaker mode).",
+    help="Disable speaker diarization (single-speaker mode; no HF token needed).",
+)
+@click.option(
+    "--no-align",
+    is_flag=True,
+    default=False,
+    help="Skip wav2vec2 phoneme-level forced alignment.",
 )
 @click.option(
     "--normalize",
@@ -219,18 +269,29 @@ def _print_speaker_preview(runtime: CliRuntime, result: RunResult) -> None:
         "to stdout."
     ),
 )
-@click.option("--model", type=str, default=None, help="Whisper model name.")
 @click.option(
-    "--model-dir",
-    type=click.Path(path_type=Path),
+    "--model",
+    type=str,
     default=None,
-    help="Local directory with a pre-downloaded CTranslate2 Whisper model.",
+    help="Whisper model name (e.g. large-v3, medium) or local CTranslate2 path.",
+)
+@click.option(
+    "--diarize-model",
+    type=str,
+    default=None,
+    help="Pyannote Hugging Face diarization pipeline ID.",
+)
+@click.option(
+    "--batch-size",
+    type=click.IntRange(min=1, max=128),
+    default=None,
+    help="WhisperX inference batch size (lower to reduce GPU VRAM usage).",
 )
 @click.option(
     "--device",
     type=click.Choice(["auto", "cuda", "cpu"], case_sensitive=False),
     default=None,
-    help="Inference device for Whisper (default: auto).",
+    help="Inference device for WhisperX (default: auto).",
 )
 @click.option(
     "--compute-type",
@@ -257,12 +318,6 @@ def _print_speaker_preview(runtime: CliRuntime, result: RunResult) -> None:
     help="Max silence gap (seconds) to merge consecutive same-speaker turns.",
 )
 @click.option(
-    "--threshold",
-    type=float,
-    default=None,
-    help="Diarization clustering threshold when --speakers is omitted (default: 0.5).",
-)
-@click.option(
     "--force",
     is_flag=True,
     default=False,
@@ -273,21 +328,24 @@ def run_cmd(
     runtime: CliRuntime,
     audio_path: Path | None,
     speakers: int | None,
+    min_speakers: int | None,
+    max_speakers: int | None,
     speaker_names: str | None,
     speaker_maps: tuple[str, ...],
     no_diarize: bool,
+    no_align: bool,
     normalize: bool,
     export_samples: bool,
     formats: tuple[str, ...],
     output_target: str | None,
     model: str | None,
-    model_dir: Path | None,
+    diarize_model: str | None,
+    batch_size: int | None,
     device: str | None,
     compute_type: str | None,
     language: str | None,
     initial_prompt: str | None,
     merge_gap: float | None,
-    threshold: float | None,
     force: bool,
 ) -> None:
     """Transcribe and diarize a single file or batch-process ``input/``.
@@ -295,37 +353,46 @@ def run_cmd(
     Args:
         runtime: Active CLI runtime owning separated ``stdout``/``stderr``.
         audio_path: Optional recording path; omits to batch-process ``input/``.
-        speakers: Exact participant count hint, or ``None`` for auto-clustering.
+        speakers: Exact participant count hint, or ``None`` for auto-detection.
+        min_speakers: Lower bound on speakers when ``speakers`` is omitted.
+        max_speakers: Upper bound on speakers when ``speakers`` is omitted.
         speaker_names: Optional comma-separated names in first-seen order.
         speaker_maps: Repeatable ``SRC=NAME`` speaker rename mappings.
         no_diarize: Skip diarization for single-speaker recordings.
+        no_align: Skip ``wav2vec2`` phoneme-level forced alignment.
         normalize: Apply ffmpeg EBU R128 loudness normalization during decode.
         export_samples: Export a short WAV sample clip per detected speaker.
         formats: Repeatable or comma-separated output format names.
         output_target: Output directory path, or ``-`` to write to ``stdout``.
         model: Whisper model override.
-        model_dir: Local pre-downloaded CTranslate2 model directory override.
+        diarize_model: Pyannote diarization Hugging Face model ID override.
+        batch_size: WhisperX GPU/CPU batch size override.
         device: Inference device override (``auto``, ``cuda``, or ``cpu``).
         compute_type: CTranslate2 compute type override.
         language: ISO 639-1 language override, or empty string to auto-detect.
         initial_prompt: Optional ASR vocabulary prompt.
         merge_gap: Maximum silence gap in seconds merged within one turn.
-        threshold: Clustering threshold used when ``speakers`` is omitted.
         force: Overwrite existing transcripts instead of skipping.
 
     Raises:
         ConfigError: If ``--output -`` is requested without an explicit
-            ``audio_path`` or if format/mapping flags are invalid.
+            ``audio_path`` or if speaker/format/mapping flags are invalid.
     """
+    validate_speaker_bounds(
+        speakers=speakers,
+        min_speakers=min_speakers,
+        max_speakers=max_speakers,
+    )
     settings = load_settings(
         overrides={
             "model": model,
-            "model_dir": model_dir,
+            "diarize_model": diarize_model,
+            "batch_size": batch_size,
+            "align": False if no_align else None,
             "device": device,
             "compute_type": compute_type,
             "language": language,
             "merge_gap_seconds": merge_gap,
-            "diarize_threshold": threshold,
         }
     )
     parsed_formats = parse_formats(formats)
@@ -335,12 +402,13 @@ def run_cmd(
 
     options = RunOptions(
         speakers=speakers,
+        min_speakers=min_speakers,
+        max_speakers=max_speakers,
         speaker_names=parse_speaker_names(speaker_names),
         speaker_map=parse_speaker_map(speaker_maps),
         diarize=not no_diarize,
         normalize=normalize,
         merge_gap_seconds=settings.merge_gap_seconds,
-        diarize_threshold=settings.diarize_threshold,
         initial_prompt=initial_prompt,
         language=settings.language or None,
         formats=parsed_formats,
@@ -465,96 +533,43 @@ def relabel_cmd(
             runtime.err.print(f"[green]✓[/green] Updated {path}")
 
 
-@click.group("models", help="Manage local token-free sherpa-onnx diarization models.")
-def models_group() -> None:
-    """Manage local token-free ``sherpa-onnx`` diarization model weights."""
-
-
-@models_group.command("fetch", help="Download diarization ONNX models from GitHub.")
-@click.option(
-    "--force",
-    is_flag=True,
-    default=False,
-    help="Re-download models even if already present.",
-)
-@click.pass_obj
-def models_fetch_cmd(runtime: CliRuntime, force: bool) -> None:
-    """Download segmentation and English WeSpeaker ONNX models.
-
-    Args:
-        runtime: Active CLI runtime.
-        force: Re-download models even when already cached locally.
-    """
-    settings = load_settings()
-    store = SherpaModelStore(settings.models_dir)
-    paths = store.fetch(force=force, reporter=ConsoleProgressReporter(runtime))
-    if not runtime.quiet:
-        runtime.err.print(
-            f"[green]✓[/green] Segmentation model: {paths.segmentation_model}"
-        )
-        runtime.err.print(
-            f"[green]✓[/green] Embedding model:    {paths.embedding_model}"
-        )
-
-
-@models_group.command("status", help="Show local diarization model paths and status.")
-@click.pass_obj
-def models_status_cmd(runtime: CliRuntime) -> None:
-    """Report whether diarization models are present in the local cache.
-
-    Exits with ``ExitCode.MISSING_DEPENDENCY`` when either ONNX model is absent.
-
-    Args:
-        runtime: Active CLI runtime.
-    """
-    settings = load_settings()
-    store = SherpaModelStore(settings.models_dir)
-    paths = store.expected_paths()
-    seg_ok = paths.segmentation_model.is_file()
-    emb_ok = paths.embedding_model.is_file()
-    logger.debug(
-        "Model cache status (segmentation=%s, embedding=%s)",
-        seg_ok,
-        emb_ok,
-    )
-    runtime.out.print(f"Models directory: {settings.models_dir.resolve()}")
-    runtime.out.print(
-        f"  segmentation: {'READY' if seg_ok else 'MISSING'} "
-        f"({paths.segmentation_model})"
-    )
-    runtime.out.print(
-        f"  embedding:    {'READY' if emb_ok else 'MISSING'} ({paths.embedding_model})"
-    )
-    if not (seg_ok and emb_ok):
-        sys.exit(ExitCode.MISSING_DEPENDENCY)
-
-
 @click.command(
     "doctor",
-    help="Check ffmpeg, CUDA/GPU availability, and local diarization models.",
+    help="Check ffmpeg, PyTorch/CUDA GPU availability, and Hugging Face readiness.",
 )
 @click.option("--json", "as_json", is_flag=True, default=False, help="Emit JSON.")
+@click.option(
+    "--verify-hf",
+    is_flag=True,
+    default=False,
+    help="Check live Hugging Face token access to the gated Pyannote model.",
+)
 @click.pass_obj
-def doctor_cmd(runtime: CliRuntime, as_json: bool) -> None:
+def doctor_cmd(runtime: CliRuntime, as_json: bool, verify_hf: bool) -> None:
     """Inspect local prerequisites and report environment readiness.
 
     Exits with ``ExitCode.MISSING_DEPENDENCY`` in human mode when ``ffmpeg`` or
-    ``ffprobe`` is missing.
+    ``ffprobe`` is missing, or ``ExitCode.AUTH_ERROR`` when ``--verify-hf``
+    fails.
 
     Args:
         runtime: Active CLI runtime.
         as_json: Emit machine-readable JSON to ``stdout`` instead of prose.
+        verify_hf: Perform a live gated-repo check against Hugging Face Hub.
     """
     settings = load_settings()
-    report = collect_diagnostics(settings)
+    report = collect_diagnostics(settings, verify_hf=verify_hf)
     payload = {
         "ffmpeg": report.ffmpeg_path,
         "ffprobe": report.ffprobe_path,
+        "whisperx_version": report.whisperx_version,
+        "torch_version": report.torch_version,
         "cuda_devices": report.cuda_device_count,
-        "cuda_libs_loaded": list(report.cuda_libs_loaded),
-        "models_dir": str(report.models_dir.resolve()),
-        "segmentation_model_ready": report.segmentation_model_ready,
-        "embedding_model_ready": report.embedding_model_ready,
+        "cuda_device_name": report.cuda_device_name,
+        "diarize_model": report.diarize_model,
+        "hf_token_configured": report.hf_token_configured,
+        "hf_access_verified": report.hf_access_verified,
+        "hf_access_detail": report.hf_access_detail,
         "input_dir": str(report.input_dir.resolve()),
         "output_dir": str(report.output_dir.resolve()),
     }
@@ -562,23 +577,31 @@ def doctor_cmd(runtime: CliRuntime, as_json: bool) -> None:
         sys.stdout.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
         return
 
+    gpu_label = (
+        f"{report.cuda_device_count} ({report.cuda_device_name})"
+        if report.cuda_device_count > 0 and report.cuda_device_name
+        else str(report.cuda_device_count)
+    )
     runtime.out.print("[bold]interview-transcriber diagnostics[/bold]")
-    runtime.out.print(f"  ffmpeg:       {report.ffmpeg_path or 'MISSING'}")
-    runtime.out.print(f"  ffprobe:      {report.ffprobe_path or 'MISSING'}")
-    runtime.out.print(
-        f"  CUDA GPUs:    {report.cuda_device_count} "
-        f"(bundled libs: {len(report.cuda_libs_loaded)})"
-    )
-    diarizer_status = (
-        "READY"
-        if (report.segmentation_model_ready and report.embedding_model_ready)
-        else "NOT FETCHED"
-    )
-    runtime.out.print(f"  diarizer:     {diarizer_status}")
-    runtime.out.print(f"  input dir:    {report.input_dir.resolve()}")
-    runtime.out.print(f"  output dir:   {report.output_dir.resolve()}")
+    runtime.out.print(f"  ffmpeg:         {report.ffmpeg_path or 'MISSING'}")
+    runtime.out.print(f"  ffprobe:        {report.ffprobe_path or 'MISSING'}")
+    runtime.out.print(f"  whisperx:       {report.whisperx_version or 'MISSING'}")
+    runtime.out.print(f"  torch:          {report.torch_version or 'MISSING'}")
+    runtime.out.print(f"  CUDA GPUs:      {gpu_label}")
+    runtime.out.print(f"  diarize model:  {report.diarize_model}")
+    token_status = "SET" if report.hf_token_configured else "NOT SET (see SETUP.md)"
+    runtime.out.print(f"  HF_TOKEN:       {token_status}")
+    if verify_hf:
+        hf_status = "AUTHORIZED" if report.hf_access_verified else "DENIED"
+        runtime.out.print(f"  HF gated check: {hf_status}")
+    runtime.out.print(f"  input dir:      {report.input_dir.resolve()}")
+    runtime.out.print(f"  output dir:     {report.output_dir.resolve()}")
+
     if not report.ffmpeg_path or not report.ffprobe_path:
         runtime.err.print(
             "[red]Missing ffmpeg/ffprobe.[/red] Install via 'sudo apt install ffmpeg'."
         )
         sys.exit(ExitCode.MISSING_DEPENDENCY)
+    if verify_hf and not report.hf_access_verified:
+        runtime.err.print(f"[red]{report.hf_access_detail}[/red]")
+        sys.exit(ExitCode.AUTH_ERROR)

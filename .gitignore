@@ -43,6 +43,7 @@ build/
 *.egg-info/
 
 # Editor / OS noise
+.vscode/
 .DS_Store
 Thumbs.db
 *.swp

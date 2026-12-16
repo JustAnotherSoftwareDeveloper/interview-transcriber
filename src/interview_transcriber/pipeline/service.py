@@ -1,8 +1,9 @@
 """Core orchestration service for single-file, batch, and relabel workflows.
 
-Coordinates probing, 16 kHz mono decoding, ASR, optional local diarization,
-word-to-speaker alignment, output rendering, and preview clip extraction behind
-protocol ports so unit tests run deterministically without ML runtimes.
+Coordinates probing, 16 kHz mono decoding, WhisperX ASR + forced alignment,
+optional Pyannote diarization, word-to-speaker alignment and smoothing, output
+rendering, and preview clip extraction behind protocol ports so unit tests run
+deterministically without ML runtimes.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ from interview_transcriber.pipeline.alignment import (
     apply_speaker_names,
     assign_speakers_to_words,
     merge_speaker_turns,
+    smooth_speaker_islands,
     summarize_speakers,
 )
 from interview_transcriber.pipeline.formatters import (
@@ -69,7 +71,7 @@ class TranscriptionService:
 
         Args:
             audio: Media probing, decoding, and clip-slicing port.
-            transcriber: Speech-to-text transcription port.
+            transcriber: Speech-to-text and forced-alignment port.
             diarizer: Optional speaker diarization port; ``None`` disables
                 diarization even if requested in ``RunOptions``.
         """
@@ -106,8 +108,9 @@ class TranscriptionService:
         Raises:
             ArtifactNotFoundError: If ``audio_path`` does not exist.
             AudioError: If media probing, decoding, or clip slicing fails.
-            TranscriptionError: If Whisper inference fails.
-            DiarizationError: If local speaker diarization fails.
+            AuthError: If Hugging Face authentication fails during diarization.
+            TranscriptionError: If WhisperX inference or alignment fails.
+            DiarizationError: If Pyannote speaker diarization fails.
         """
         if not audio_path.is_file():
             raise ArtifactNotFoundError(f"Audio file not found: {audio_path}")
@@ -144,10 +147,13 @@ class TranscriptionService:
             )
 
         logger.info(
-            "Starting pipeline for %s (diarize=%s, speakers=%s, normalize=%s)",
+            "Starting pipeline for %s (diarize=%s, speakers=%s, range=%s..%s, "
+            "normalize=%s)",
             audio_path.name,
             options.diarize and self._diarizer is not None,
             options.speakers,
+            options.min_speakers,
+            options.max_speakers,
             options.normalize,
         )
         if reporter:
@@ -175,7 +181,7 @@ class TranscriptionService:
             )
 
             if reporter:
-                reporter.status("Running Whisper speech-to-text...")
+                reporter.status("Running WhisperX speech-to-text & alignment...")
             asr_output = self._transcriber.transcribe(
                 wav_path,
                 language=options.language,
@@ -185,23 +191,19 @@ class TranscriptionService:
             spans: tuple[SpeakerSpan, ...] = ()
             if options.diarize and self._diarizer is not None:
                 if reporter:
-                    speaker_note = (
-                        f" (target: {options.speakers} speakers)"
-                        if options.speakers
-                        else " (auto speaker count)"
-                    )
-                    reporter.status(
-                        f"Running local speaker diarization{speaker_note}..."
-                    )
+                    speaker_note = self._format_speaker_hint(options)
+                    reporter.status(f"Running speaker diarization{speaker_note}...")
                 spans = self._diarizer.diarize(
                     wav_path,
                     num_speakers=options.speakers,
-                    threshold=options.diarize_threshold,
+                    min_speakers=options.min_speakers,
+                    max_speakers=options.max_speakers,
                 )
 
             labeled_words = assign_speakers_to_words(asr_output.segments, spans)
+            smoothed_words = smooth_speaker_islands(labeled_words)
             merged_turns = merge_speaker_turns(
-                labeled_words,
+                smoothed_words,
                 merge_gap_seconds=options.merge_gap_seconds,
             )
             named_turns, mapping = apply_speaker_names(
@@ -211,7 +213,7 @@ class TranscriptionService:
             )
             logger.debug(
                 "Aligned %d word(s) into %d turn(s) across %d speaker(s)",
-                len(labeled_words),
+                len(smoothed_words),
                 len(named_turns),
                 len(mapping),
             )
@@ -264,6 +266,16 @@ class TranscriptionService:
             transcript=transcript,
             skipped=False,
         )
+
+    @staticmethod
+    def _format_speaker_hint(options: RunOptions) -> str:
+        if options.speakers is not None:
+            return f" (target: {options.speakers} speakers)"
+        if options.min_speakers is not None or options.max_speakers is not None:
+            low = options.min_speakers if options.min_speakers is not None else 1
+            high = options.max_speakers if options.max_speakers is not None else "auto"
+            return f" (range: {low}..{high} speakers)"
+        return " (auto speaker count)"
 
     def _export_speaker_samples(
         self,

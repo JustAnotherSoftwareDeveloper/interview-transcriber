@@ -1,65 +1,63 @@
 # interview-transcriber
 
-Local, token-free CLI for transcribing and diarizing multi-speaker interviews on Linux, macOS, and Windows.
+Local CLI powered by **[WhisperX](https://github.com/m-bain/whisperX)** for transcribing, phoneme-aligning, and diarizing multi-speaker interviews on Linux, macOS, and Windows.
 
-`interview-transcriber` fuses **`faster-whisper`** (CTranslate2 word-level speech-to-text) with **`sherpa-onnx`** (ONNX Runtime speaker diarization using GitHub-hosted Pyannote segmentation + English WeSpeaker embeddings). It runs entirely on your machine with **no Hugging Face account, no API keys, and no PyTorch installation**.
+`interview-transcriber` wraps WhisperX's full ML pipeline (**batched `faster-whisper` ASR** + **VAD pre-chunking** + **`wav2vec2` forced word alignment** + **`pyannote/speaker-diarization-community-1`**) in a clean interview-focused workflow with FFmpeg normalization, speaker sample clip extraction, instant post-run relabeling, and multi-format rendering.
+
+> **First time here?** Follow the step-by-step walkthrough in **[SETUP.md](SETUP.md)** (includes Hugging Face token setup for Pyannote diarization).
 
 ## Why Use This
 
-- **Takes any audio or video format:** Decodes `.mp3`, `.wav`, `.m4a`, `.flac`, `.ogg`, `.opus`, `.mp4`, `.mkv`, and more via `ffmpeg`, with optional loudness normalization (`--normalize`).
-- **Speaker-aware conversation output:** Aligns word-level timestamps to speaker turns and merges consecutive same-speaker phrases into readable dialogue paragraphs (`.md`, `.txt`, `.srt`, `.vtt`, and canonical `.json`).
-- **Two-step speaker naming without re-running inference:** Prints representative timestamped quotes per speaker (and optional 6-second audio samples via `--export-samples`), then lets you run `relabel` to rename `SPEAKER_00` / `SPEAKER_01` across all output formats in milliseconds.
+- **Takes any audio or video format:** Decodes `.mp3`, `.wav`, `.m4a`, `.flac`, `.ogg`, `.opus`, `.mp4`, `.mkv`, and more via `ffmpeg`, with optional EBU R128 loudness normalization (`--normalize`).
+- **Phoneme-aligned, neural-diarized dialogue:** Uses `wav2vec2` forced alignment and Pyannote neural diarization with single-word island smoothing and clean compound/punctuation joining to produce readable conversation turns (`.md`, `.txt`, `.srt`, `.vtt`, and canonical `.json`).
+- **Two-step speaker naming without re-running GPU inference:** Prints representative timestamped quotes per speaker (and optional 6-second WAV samples via `--export-samples`), then lets you run `relabel` to rename `SPEAKER_00` / `SPEAKER_01` across every output format in milliseconds.
+- **Low-VRAM & desktop GPU friendly:** In-code fallback defaults (`small`, `int8`, `batch_size=4`) fit within **2 GiB VRAM** out of the box, `.env` is loaded automatically for per-machine tuning (e.g. `large-v3` + `int8_float16` + `batch_size=8` on 8 GB GPUs), and GPU memory is freed between ASR, alignment, and diarization stages.
 - **Drop-in `input/` -> `output/` workflow:** Drop recordings into the gitignored `input/` folder and run `uv run transcribe run`, or point directly at any file path on disk.
-- **Pipe-friendly CLI (`clig.dev`):** Human status and progress go to `stderr`; `--output -` writes pure transcript/JSON output to `stdout`.
+- **Pipe-friendly CLI (`clig.dev`):** Human status, progress, and logs go strictly to `stderr`; `--output -` writes pure transcript/JSON output to `stdout`.
 
 ## Prerequisites
 
 - **Python 3.12+** and **[`uv`](https://docs.astral.sh/uv/)**
-- **`ffmpeg`** (includes `ffprobe`):
-  - Ubuntu / Debian / Linux Mint: `sudo apt install ffmpeg`
-  - macOS: `brew install ffmpeg`
-- **Optional:** NVIDIA GPU with CUDA 12 drivers for fast GPU transcription (CPU works automatically as a fallback).
+- **`ffmpeg`** (includes `ffprobe`): `sudo apt install ffmpeg` (Ubuntu/Debian) or `brew install ffmpeg` (macOS)
+- **Free Hugging Face account + Read token** for gated Pyannote diarization (not required for single-speaker `--no-diarize` runs) — see [SETUP.md](SETUP.md)
+- **Optional:** NVIDIA GPU with CUDA 12 drivers for fast batched GPU inference (CPU works automatically as a fallback)
 
 ## Quickstart
+
+See [SETUP.md](SETUP.md) for the full guided setup. Short version:
 
 ```bash
 git clone https://github.com/JustAnotherSoftwareDeveloper/interview-transcriber.git
 cd interview-transcriber
-
-# CPU install (Linux / macOS / Windows)
 uv sync
 
-# NVIDIA GPU install (Linux CUDA 12)
-uv sync --extra cuda
-
-# Optional: copy defaults template into a local .env
+# Accept license at https://huggingface.co/pyannote/speaker-diarization-community-1
+# Copy .env.example -> .env and set HF_TOKEN=hf_...
 cp .env.example .env
 
-# Verify ffmpeg, GPU, and model status
-uv run transcribe doctor
-
-# Download token-free diarization ONNX models from GitHub Releases into ./models/
-uv run transcribe models fetch
+# Verify ffmpeg, GPU, and live Hugging Face gated-repo access
+uv run transcribe doctor --verify-hf
 ```
 
 ## Usage
 
 All commands work via `uv run transcribe ...` or `uv run interview-transcriber ...`.
 
-### Transcribe a two-speaker interview
+### Transcribe a multi-speaker interview
 
 ```bash
-uv run transcribe run "/path/to/interview.mp3" --speakers 2 --normalize
+uv run transcribe run "/path/to/interview.mp3" --speakers 2 --normalize --export-samples
 ```
 
 Outputs are written to `output/<filename-stem>/`:
 - `transcript.md` — formatted conversation script with a speaker summary table
 - `transcript.txt` — timestamped plain text
-- `transcript.json` — canonical transcript with word timestamps (used by `relabel`)
+- `transcript.json` — canonical transcript with aligned word timestamps (used by `relabel`)
+- `samples/SPEAKER_00_sample.wav`, ... *(when `--export-samples` is passed)*
 
-### Rename speakers after inspecting the quotes
+### Rename speakers after inspecting quotes / samples
 
-`run` prints sample quotes for each detected speaker (`SPEAKER_00`, `SPEAKER_01`, ...). Once you know who is who, relabel every generated format instantly without re-running inference:
+Once you know who is who, relabel every generated format instantly without re-running inference:
 
 ```bash
 uv run transcribe relabel output/interview/transcript.json \
@@ -72,8 +70,6 @@ You can also name speakers up front in order of first appearance:
 ```bash
 uv run transcribe run interview.mp3 --speakers 2 --names "Interviewer,Guest"
 ```
-
-Pass `--export-samples` during `run` to also write a short WAV clip per detected speaker into `output/<stem>/samples/`.
 
 ### Batch-process everything in `input/`
 
@@ -88,6 +84,9 @@ Files with an existing `output/<stem>/transcript.json` are skipped automatically
 ### Common recipes
 
 ```bash
+# Speaker count range when exact count is uncertain
+uv run transcribe run interview.mp3 --min-speakers 2 --max-speakers 4
+
 # Generate every format (Markdown, plain text, SRT, WebVTT, JSON)
 uv run transcribe run input/recording.m4a --speakers 2 --format all
 
@@ -95,14 +94,11 @@ uv run transcribe run input/recording.m4a --speakers 2 --format all
 uv run transcribe run interview.mp3 --speakers 2 \
   --initial-prompt "Brooklyn, stickball, Flatbush"
 
-# Single-speaker recording (skip diarization)
+# Single-speaker recording (skip diarization; no HF_TOKEN needed)
 uv run transcribe run voice_memo.m4a --no-diarize
 
 # Pipe pure JSON to jq
 uv run transcribe run interview.mp3 --speakers 2 --format json --output - | jq '.turns[:3]'
-
-# Fully offline run with a pre-downloaded local CTranslate2 Whisper directory
-uv run transcribe run interview.mp3 --speakers 2 --model-dir /path/to/faster-whisper-large-v3
 
 # Verbose diagnostic logs (stderr) and/or persistent debug log file
 uv run transcribe -v run interview.mp3 --speakers 2
@@ -114,18 +110,16 @@ uv run transcribe -q run interview.mp3 --speakers 2
 
 ## Configuration
 
-Settings follow strict four-tier precedence (highest to lowest):
+Settings are read from `.env` by default and follow strict four-tier precedence (highest to lowest):
 
-1. **CLI flags** (e.g. `--model medium --device cpu`)
-2. **Environment variables and `.env`** (`TRANSCRIBER_*` — see [`.env.example`](.env.example))
+1. **CLI flags** (e.g. `--model large-v3 --compute-type int8_float16 --batch-size 8`)
+2. **Environment variables and `.env`** (`HF_TOKEN` and `TRANSCRIBER_*` — see [`.env.example`](.env.example) for 2 GiB, 6–8 GiB, and 12+ GiB GPU presets)
 3. **User config file** (`$XDG_CONFIG_HOME/interview-transcriber/config.toml` or `~/.config/interview-transcriber/config.toml`)
-4. **Built-in defaults** (`model=large-v3`, `device=auto`, `compute_type=auto`, `language=en`, `merge_gap_seconds=1.5`)
+4. **Built-in 2 GiB VRAM fallbacks** (`model=small`, `device=auto`, `compute_type=int8`, `batch_size=4`, `language=en`, `align=true`, `merge_gap_seconds=1.5`)
 
-## Hardware & Accuracy Notes
+## Privacy & Git Safety
 
-- **8 GB VRAM GPUs (e.g. RTX 4060):** `large-v3` with `float16` fits comfortably in CTranslate2 (~3–4 GB VRAM) while `sherpa-onnx` diarization runs in parallel on CPU threads. If VRAM is tight, pass `--compute-type int8` or `--model medium`.
-- **Known vs. unknown speaker counts:** Pass `--speakers N` whenever you know the participant count. When omitted, `sherpa-onnx` clusters automatically using `--threshold` (default `0.5`; lower values split into more speakers, higher values merge).
-- **Privacy & Git safety:** `.gitignore` blocks `.env`, `input/*`, `output/*`, `models/*`, and common media/subtitle extensions (`*.mp3`, `*.wav`, `*.m4a`, `*.mp4`, `*.srt`, `*.vtt`) so personal recordings are never committed.
+`.gitignore` blocks `.env`, `input/*`, `output/*`, `models/*`, and common media/subtitle extensions (`*.mp3`, `*.wav`, `*.m4a`, `*.mp4`, `*.srt`, `*.vtt`) so personal recordings, transcripts, and your `HF_TOKEN` are never committed.
 
 ## Development
 

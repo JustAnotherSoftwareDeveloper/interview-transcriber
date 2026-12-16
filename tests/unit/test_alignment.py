@@ -1,4 +1,4 @@
-"""Unit tests for word-to-speaker alignment, turn merging, and speaker naming."""
+"""Unit tests for word-to-speaker alignment, smoothing, turn merging, and naming."""
 
 from __future__ import annotations
 
@@ -9,9 +9,11 @@ from interview_transcriber.pipeline.alignment import (
     assign_speakers_to_words,
     join_words_text,
     merge_speaker_turns,
+    smooth_speaker_islands,
     summarize_speakers,
 )
 from interview_transcriber.pipeline.models import (
+    LabeledWord,
     RawSegment,
     SpeakerSpan,
     Word,
@@ -49,6 +51,27 @@ def test_assign_speakers_uses_max_overlap_and_nearest_gap_fallback() -> None:
 
 
 @pytest.mark.unit
+def test_assign_speakers_sums_fragmented_spans_per_speaker() -> None:
+    segments = (
+        RawSegment(
+            text="together",
+            start=0.0,
+            end=1.0,
+            words=(Word("together", 0.0, 1.0),),
+        ),
+    )
+    spans = (
+        SpeakerSpan("SPEAKER_00", 0.0, 0.35),
+        SpeakerSpan("SPEAKER_01", 0.35, 0.70),
+        SpeakerSpan("SPEAKER_00", 0.70, 1.0),
+    )
+
+    labeled = assign_speakers_to_words(segments, spans)
+
+    assert labeled[0].speaker == "SPEAKER_00"
+
+
+@pytest.mark.unit
 def test_assign_speakers_defaults_to_single_speaker_when_no_spans() -> None:
     segments = (RawSegment(text="Solo narration.", start=0.0, end=2.0),)
 
@@ -60,18 +83,52 @@ def test_assign_speakers_defaults_to_single_speaker_when_no_spans() -> None:
 
 
 @pytest.mark.unit
-def test_join_words_text_attaches_punctuation_and_contractions() -> None:
+def test_join_words_text_attaches_punctuation_contractions_and_hyphens() -> None:
     words = (
         Word(" We", 0.0, 0.2),
         Word(" didn", 0.2, 0.4),
         Word("'t", 0.4, 0.5),
-        Word(" know", 0.5, 0.8),
-        Word(",", 0.8, 0.9),
-        Word(" right", 0.9, 1.1),
-        Word("?", 1.1, 1.2),
+        Word(" risk", 0.5, 0.7),
+        Word(" well", 0.7, 0.9),
+        Word("-being", 0.9, 1.1),
+        Word(",", 1.1, 1.2),
+        Word(" 50", 1.2, 1.4),
+        Word("-50", 1.4, 1.6),
+        Word(" -", 1.6, 1.7),
+        Word(" right", 1.7, 1.9),
+        Word("?", 1.9, 2.0),
     )
 
-    assert join_words_text(words) == "We didn't know, right?"
+    assert join_words_text(words) == "We didn't risk well-being, 50-50 - right?"
+
+
+@pytest.mark.unit
+def test_smooth_speaker_islands_fixes_mid_sentence_flicker_but_keeps_backchannels() -> (
+    None
+):
+    mid_sentence = (
+        LabeledWord("SPEAKER_00", Word("And", 0.0, 0.2)),
+        LabeledWord("SPEAKER_01", Word("when", 0.22, 0.45)),
+        LabeledWord("SPEAKER_00", Word("did", 0.48, 0.7)),
+    )
+    smoothed = smooth_speaker_islands(mid_sentence)
+    assert [item.speaker for item in smoothed] == [
+        "SPEAKER_00",
+        "SPEAKER_00",
+        "SPEAKER_00",
+    ]
+
+    backchannel = (
+        LabeledWord("SPEAKER_00", Word("yes.", 0.0, 0.3)),
+        LabeledWord("SPEAKER_01", Word("Yeah.", 0.4, 0.6)),
+        LabeledWord("SPEAKER_00", Word("Then", 0.7, 0.9)),
+    )
+    preserved = smooth_speaker_islands(backchannel)
+    assert [item.speaker for item in preserved] == [
+        "SPEAKER_00",
+        "SPEAKER_01",
+        "SPEAKER_00",
+    ]
 
 
 @pytest.mark.unit

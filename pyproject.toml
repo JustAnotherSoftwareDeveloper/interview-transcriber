@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "interview-transcriber"
-version = "0.1.0"
-description = "Local, token-free CLI for transcribing and diarizing multi-speaker interviews."
+version = "0.2.0"
+description = "Local CLI powered by WhisperX for transcribing, force-aligning, and diarizing multi-speaker interviews."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -13,22 +13,15 @@ requires-python = ">=3.12"
 authors = [
     { name = "Michael Sila" },
 ]
-keywords = ["transcription", "diarization", "whisper", "sherpa-onnx", "cli", "audio"]
+keywords = ["transcription", "diarization", "whisperx", "whisper", "pyannote", "cli", "audio"]
 dependencies = [
     "click>=8.2",
-    "faster-whisper>=1.1",
     "numpy>=2.0",
     "pydantic>=2.10",
     "pydantic-settings>=2.7",
+    "python-dotenv>=1.0",
     "rich>=13.9",
-    "sherpa-onnx>=1.10",
-    "soundfile>=0.13",
-]
-
-[project.optional-dependencies]
-cuda = [
-    "nvidia-cublas-cu12>=12.4; sys_platform == 'linux'",
-    "nvidia-cudnn-cu12>=9.1; sys_platform == 'linux'",
+    "whisperx>=3.8.6",
 ]
 
 [project.scripts]

@@ -1,7 +1,8 @@
 """Four-tier application configuration loader and validated settings model.
 
 Settings are resolved in strict descending precedence:
-CLI flags > environment variables / ``.env`` > XDG TOML config > built-in defaults.
+CLI flags > process environment variables > ``.env`` > XDG TOML config >
+conservative 2 GiB VRAM in-code fallbacks.
 """
 
 from __future__ import annotations
@@ -12,16 +13,26 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
-from pydantic import Field, ValidationError, field_validator
+from dotenv import dotenv_values
+from pydantic import (
+    AliasChoices,
+    Field,
+    SecretStr,
+    ValidationError,
+    field_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from interview_transcriber.shared.errors import ConfigError
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_DIARIZE_MODEL = "pyannote/speaker-diarization-community-1"
+
 VALID_LOG_LEVELS: frozenset[str] = frozenset(
     {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
 )
+VALID_DEVICES: frozenset[str] = frozenset({"auto", "cuda", "cpu"})
 
 
 def default_config_path() -> Path:
@@ -54,18 +65,24 @@ def _load_toml_defaults(config_path: Path) -> dict[str, Any]:
 class AppSettings(BaseSettings):
     """Validated runtime settings loaded from environment, ``.env``, and TOML.
 
+    In-code fallback defaults (``model="small"``, ``compute_type="int8"``,
+    ``batch_size=4``) are intentionally sized to fit within 2 GiB of GPU VRAM
+    (or run briskly on CPU) when no ``.env`` file or CLI overrides are supplied.
+
     Attributes:
-        model: Whisper model identifier passed to ``faster-whisper``.
-        model_dir: Optional local CTranslate2 model directory for offline runs.
+        model: Whisper model identifier or local directory passed to WhisperX.
         device: Inference device selector (``auto``, ``cuda``, or ``cpu``).
-        compute_type: CTranslate2 quantization mode (e.g., ``auto``, ``float16``).
+        compute_type: CTranslate2 compute type (``int8``, ``int8_float16``,
+            ``float16``, ``float32``, or ``auto``).
+        batch_size: Number of VAD speech chunks processed per WhisperX batch.
         language: Optional ISO 639-1 language code; ``None`` or empty auto-detects.
+        align: Whether to run ``wav2vec2`` phoneme-level forced alignment.
+        align_model: Optional custom Hugging Face or torchaudio alignment model.
+        diarize_model: Hugging Face Pyannote diarization pipeline repository ID.
+        hf_token: Secret Hugging Face Read token for gated Pyannote diarization.
         input_dir: Default batch input folder for audio and video files.
         output_dir: Default root folder for generated transcript directories.
-        models_dir: Local cache directory for downloaded ONNX diarization weights.
         merge_gap_seconds: Maximum pause in seconds bridged when merging turns.
-        diarize_threshold: Clustering threshold used when speaker count is omitted.
-        diarize_threads: CPU thread count allocated to ``sherpa-onnx``.
         log_level: Default diagnostic log level when ``-v``/``-q`` are not passed.
     """
 
@@ -74,20 +91,44 @@ class AppSettings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        frozen=True,
     )
 
-    model: str = Field(default="large-v3", min_length=1)
-    model_dir: Path | None = Field(default=None)
+    # Conservative 2 GiB VRAM in-code fallbacks; override in .env for larger GPUs.
+    model: str = Field(default="small", min_length=1)
     device: str = Field(default="auto")
-    compute_type: str = Field(default="auto")
+    compute_type: str = Field(default="int8")
+    batch_size: int = Field(default=4, ge=1, le=128)
     language: str | None = Field(default="en")
+    align: bool = Field(default=True)
+    align_model: str | None = Field(default=None)
+    diarize_model: str = Field(default=DEFAULT_DIARIZE_MODEL, min_length=1)
+    # Accept standard HF_TOKEN alongside TRANSCRIBER_HF_TOKEN so users following
+    # Hugging Face documentation do not need to duplicate the secret.
+    hf_token: SecretStr | None = Field(
+        default=None,
+        validation_alias=AliasChoices("hf_token", "TRANSCRIBER_HF_TOKEN", "HF_TOKEN"),
+    )
     input_dir: Path = Field(default=Path("input"))
     output_dir: Path = Field(default=Path("output"))
-    models_dir: Path = Field(default=Path("models"))
     merge_gap_seconds: float = Field(default=1.5, ge=0.0, le=30.0)
-    diarize_threshold: float = Field(default=0.5, gt=0.0, lt=2.0)
-    diarize_threads: int = Field(default=4, ge=1, le=64)
     log_level: str = Field(default="WARNING")
+
+    @field_validator("hf_token", mode="before")
+    @classmethod
+    def _empty_token_as_none(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("device")
+    @classmethod
+    def _validate_device(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if normalized not in VALID_DEVICES:
+            allowed = ", ".join(sorted(VALID_DEVICES))
+            raise ValueError(f"Unsupported device '{value}'. Choose one of: {allowed}.")
+        return normalized
 
     @field_validator("log_level")
     @classmethod
@@ -101,6 +142,14 @@ class AppSettings(BaseSettings):
         return normalized
 
 
+def _env_or_dotenv_sets_key(key: str, dotenv_keys: set[str]) -> bool:
+    if key == "hf_token":
+        candidates = ("TRANSCRIBER_HF_TOKEN", "HF_TOKEN")
+    else:
+        candidates = (f"TRANSCRIBER_{key.upper()}",)
+    return any(bool(os.environ.get(name)) or name in dotenv_keys for name in candidates)
+
+
 def load_settings(
     *,
     env_file: Path | None = Path(".env"),
@@ -109,12 +158,13 @@ def load_settings(
 ) -> AppSettings:
     """Load validated settings enforcing four-tier precedence.
 
-    Precedence order (highest to lowest): explicit ``overrides`` (CLI flags),
-    process environment variables, ``env_file`` (``.env``), XDG TOML config,
-    and built-in field defaults.
+    Reads ``.env`` by default when present. Precedence order (highest to
+    lowest): explicit ``overrides`` (CLI flags), process environment variables,
+    ``env_file`` (``.env``), XDG TOML config, and 2 GiB VRAM in-code fallbacks.
 
     Args:
-        env_file: Optional path to a dotenv file; ignored if missing.
+        env_file: Optional path to a dotenv file; defaults to ``Path(".env")``
+            and is ignored if missing.
         config_path: Optional TOML config file path; defaults to the XDG path.
         overrides: Explicit highest-precedence values (``None`` entries ignored).
 
@@ -128,17 +178,21 @@ def load_settings(
     resolved_config = config_path or default_config_path()
     toml_values = _load_toml_defaults(resolved_config)
 
+    active_env_file = env_file if env_file and env_file.is_file() else None
+    dotenv_keys: set[str] = set()
+    if active_env_file is not None:
+        raw_dotenv = dotenv_values(active_env_file, encoding="utf-8")
+        dotenv_keys = {k for k, v in raw_dotenv.items() if v is not None and v.strip()}
+
     # Pydantic-settings gives init kwargs higher priority than environment
-    # variables. Filter out TOML keys that are already set in os.environ so
-    # process env vars always override the XDG TOML file.
-    env_prefix = "TRANSCRIBER_"
+    # variables and .env files. Filter out TOML keys already set in os.environ
+    # or .env so both always override the XDG TOML file.
     merged_init: dict[str, Any] = {
         key: value
         for key, value in toml_values.items()
-        if f"{env_prefix}{key.upper()}" not in os.environ
+        if not _env_or_dotenv_sets_key(key, dotenv_keys)
     }
 
-    active_env_file = env_file if env_file and env_file.is_file() else None
     clean_overrides = (
         {k: v for k, v in overrides.items() if v is not None} if overrides else {}
     )

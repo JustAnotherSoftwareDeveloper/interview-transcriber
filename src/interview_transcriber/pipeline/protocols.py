@@ -1,8 +1,8 @@
-"""Structural protocols decoupling core orchestration from ffmpeg and ML backends.
+"""Structural protocols decoupling core orchestration from ffmpeg and WhisperX.
 
 Defining these ports with ``typing.Protocol`` lets ``TranscriptionService`` stay
-framework-free and unit-testable with verified in-memory fakes while allowing
-future backend adapters (for example alternative diarizers) to plug in cleanly.
+framework-free and unit-testable with verified in-memory fakes without importing
+PyTorch or WhisperX during test execution.
 """
 
 from __future__ import annotations
@@ -74,7 +74,7 @@ class AudioProcessor(Protocol):
 
 
 class Transcriber(Protocol):
-    """Port for speech-to-text transcription backends."""
+    """Port for speech-to-text and forced-alignment backends."""
 
     def transcribe(
         self,
@@ -97,22 +97,23 @@ class Transcriber(Protocol):
 
 
 class Diarizer(Protocol):
-    """Port for local speaker diarization backends."""
+    """Port for speaker diarization backends."""
 
     def diarize(
         self,
         wav_path: Path,
         *,
         num_speakers: int | None = None,
-        threshold: float = 0.5,
+        min_speakers: int | None = None,
+        max_speakers: int | None = None,
     ) -> tuple[SpeakerSpan, ...]:
         """Partition a 16 kHz mono WAV file into speaker-labeled time intervals.
 
         Args:
             wav_path: Path to a 16 kHz mono PCM WAV file.
-            num_speakers: Known speaker count, or ``None`` for auto-clustering.
-            threshold: Clustering threshold applied when ``num_speakers`` is
-                ``None``.
+            num_speakers: Exact speaker count, or ``None`` for automatic detection.
+            min_speakers: Optional lower bound when ``num_speakers`` is omitted.
+            max_speakers: Optional upper bound when ``num_speakers`` is omitted.
 
         Returns:
             Time-ordered tuple of ``SpeakerSpan`` intervals.

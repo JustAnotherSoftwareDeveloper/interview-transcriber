@@ -1,16 +1,18 @@
-"""Local, token-free CLI and library for transcribing multi-speaker interviews.
+"""Local CLI and library powered by WhisperX for multi-speaker interviews.
 
-This package combines ``faster-whisper`` (CTranslate2) for word-level speech
-recognition with ``sherpa-onnx`` for local speaker diarization. As a library,
-it attaches a ``logging.NullHandler`` to its root logger and leaves handler
-configuration to the CLI entry point or calling application.
+This package wraps WhisperX (batched ``faster-whisper`` ASR, ``wav2vec2``
+phoneme-level forced alignment, and Pyannote neural speaker diarization) in a
+clean interview workflow with FFmpeg decoding, speaker sample extraction,
+instant relabeling, and multi-format rendering. As a library, it attaches a
+``logging.NullHandler`` to its root logger and leaves handler configuration to
+the CLI entry point or calling application.
 """
 
 from __future__ import annotations
 
 import logging
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 # Libraries must never configure root handlers; attach NullHandler so callers
 # without logging configured do not receive stdlib last-resort warnings.

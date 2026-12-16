@@ -127,7 +127,7 @@ class FakeTranscriber:
             ),
             language="en",
             language_probability=0.99,
-            model="fake-whisper",
+            model="whisperx:fake",
         )
 
 
@@ -139,8 +139,8 @@ class FakeDiarizer:
         SpeakerSpan("SPEAKER_00", 0.0, 2.1),
         SpeakerSpan("SPEAKER_01", 2.3, 9.5),
     )
-    calls: list[tuple[Path, int | None, float]] = field(
-        default_factory=list[tuple[Path, int | None, float]]
+    calls: list[tuple[Path, int | None, int | None, int | None]] = field(
+        default_factory=list[tuple[Path, int | None, int | None, int | None]]
     )
 
     def diarize(
@@ -148,9 +148,10 @@ class FakeDiarizer:
         wav_path: Path,
         *,
         num_speakers: int | None = None,
-        threshold: float = 0.5,
+        min_speakers: int | None = None,
+        max_speakers: int | None = None,
     ) -> tuple[SpeakerSpan, ...]:
-        self.calls.append((wav_path, num_speakers, threshold))
+        self.calls.append((wav_path, num_speakers, min_speakers, max_speakers))
         return self.spans
 
 

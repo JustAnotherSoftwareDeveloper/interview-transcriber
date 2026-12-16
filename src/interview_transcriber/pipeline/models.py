@@ -45,10 +45,10 @@ class Word:
     """Single recognized word token with audio-relative timestamps.
 
     Attributes:
-        text: Surface word text as emitted by the ASR engine.
+        text: Surface word text as emitted by WhisperX.
         start: Start timestamp in seconds from audio beginning.
         end: End timestamp in seconds from audio beginning.
-        probability: Token confidence score in ``[0.0, 1.0]``.
+        probability: Token or alignment confidence score in ``[0.0, 1.0]``.
     """
 
     text: str
@@ -65,7 +65,7 @@ class RawSegment:
         text: Full segment text.
         start: Segment start offset in seconds.
         end: Segment end offset in seconds.
-        words: Optional word-level timestamps within this segment.
+        words: Optional phoneme-aligned word-level timestamps within this segment.
     """
 
     text: str
@@ -183,13 +183,14 @@ class RunOptions:
     """Per-invocation options controlling transcription, diarization, and output.
 
     Attributes:
-        speakers: Exact speaker count hint, or ``None`` for automatic clustering.
+        speakers: Exact speaker count hint, or ``None`` for automatic detection.
+        min_speakers: Lower bound on speaker count when ``speakers`` is omitted.
+        max_speakers: Upper bound on speaker count when ``speakers`` is omitted.
         speaker_names: Positional speaker names in order of first appearance.
         speaker_map: Explicit ``(source_label, target_name)`` renames.
-        diarize: Whether to run speaker diarization.
+        diarize: Whether to run Pyannote speaker diarization.
         normalize: Whether to apply ffmpeg loudness normalization during decode.
         merge_gap_seconds: Max pause in seconds bridged within one speaker turn.
-        diarize_threshold: Clustering threshold when ``speakers`` is ``None``.
         initial_prompt: Optional ASR vocabulary bias prompt.
         language: Optional forced language code (``None`` auto-detects).
         formats: Output formats to write (canonical JSON is always ensured).
@@ -198,12 +199,13 @@ class RunOptions:
     """
 
     speakers: int | None = None
+    min_speakers: int | None = None
+    max_speakers: int | None = None
     speaker_names: tuple[str, ...] = ()
     speaker_map: tuple[tuple[str, str], ...] = ()
     diarize: bool = True
     normalize: bool = False
     merge_gap_seconds: float = 1.5
-    diarize_threshold: float = 0.5
     initial_prompt: str | None = None
     language: str | None = None
     formats: tuple[OutputFormat, ...] = DEFAULT_OUTPUT_FORMATS

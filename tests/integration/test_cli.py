@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import logging
 from typing import TYPE_CHECKING
@@ -12,10 +11,9 @@ from click.testing import CliRunner
 
 from interview_transcriber.cli import commands
 from interview_transcriber.cli.app import cli
-from interview_transcriber.cli.runtime import PACKAGE_LOGGER_NAME
+from interview_transcriber.cli.runtime import PACKAGE_LOGGER_NAME, ExitCode
 from interview_transcriber.pipeline.service import TranscriptionService
-from interview_transcriber.pipeline.whisper_adapter import preload_nvidia_cuda_libs
-from interview_transcriber.shared.errors import ArtifactNotFoundError
+from interview_transcriber.shared.errors import ArtifactNotFoundError, ConfigError
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -69,7 +67,6 @@ def test_cli_run_stdout_json_is_pure_and_relabel_works(
         ],
     )
     assert stdout_res.exit_code == 0, stdout_res.output
-    # Click 8.2+ mixes stderr unless split; verify JSON payload is valid
     json_start = stdout_res.output.index("{")
     parsed = json.loads(stdout_res.output[json_start:])
     assert parsed["source_file"] == "sample.mp3"
@@ -100,24 +97,51 @@ def test_cli_run_stdout_json_is_pure_and_relabel_works(
 
 
 @pytest.mark.integration
+def test_cli_run_rejects_conflicting_speaker_bounds(tmp_path: Path) -> None:
+    audio_file = tmp_path / "clip.mp3"
+    audio_file.write_bytes(b"mp3")
+    runner = CliRunner()
+
+    conflict = runner.invoke(
+        cli,
+        ["run", str(audio_file), "--speakers", "2", "--min-speakers", "1"],
+    )
+    assert isinstance(conflict.exception, ConfigError)
+
+    inverted = runner.invoke(
+        cli,
+        ["run", str(audio_file), "--min-speakers", "4", "--max-speakers", "2"],
+    )
+    assert isinstance(inverted.exception, ConfigError)
+
+
+@pytest.mark.integration
 def test_cli_doctor_json_emits_valid_payload() -> None:
     runner = CliRunner()
     result = runner.invoke(cli, ["doctor", "--json"])
     assert result.exit_code == 0
     payload = json.loads(result.output)
     assert "ffmpeg" in payload
+    assert "whisperx_version" in payload
+    assert "torch_version" in payload
     assert "cuda_devices" in payload
+    assert "hf_token_configured" in payload
 
 
-@pytest.mark.unit
-def test_preload_nvidia_cuda_libs_handles_missing_nvidia_namespace(
+@pytest.mark.integration
+def test_cli_doctor_verify_hf_exits_auth_error_when_unset(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def _raise_missing(_name: str) -> None:
-        raise ModuleNotFoundError("No module named 'nvidia'")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    monkeypatch.delenv("TRANSCRIBER_HF_TOKEN", raising=False)
 
-    monkeypatch.setattr(importlib.util, "find_spec", _raise_missing)
-    assert preload_nvidia_cuda_libs() == ()
+    runner = CliRunner()
+    result = runner.invoke(cli, ["doctor", "--verify-hf"])
+
+    assert result.exit_code == ExitCode.AUTH_ERROR
+    assert "HF_TOKEN" in result.output
 
 
 @pytest.mark.unit

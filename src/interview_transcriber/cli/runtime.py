@@ -19,6 +19,7 @@ from rich.logging import RichHandler
 
 from interview_transcriber.shared.errors import (
     ArtifactNotFoundError,
+    AuthError,
     ConfigError,
     DependencyMissingError,
 )
@@ -30,7 +31,7 @@ if TYPE_CHECKING:
     from interview_transcriber.shared.errors import TranscriberError
 
 PACKAGE_LOGGER_NAME = "interview_transcriber"
-_THIRD_PARTY_LOGGERS: tuple[str, ...] = ("faster_whisper", "ctranslate2")
+_THIRD_PARTY_LOGGERS: tuple[str, ...] = ("whisperx", "faster_whisper", "pyannote")
 _MANAGED_HANDLER_ATTR = "_interview_transcriber_managed"
 
 
@@ -41,8 +42,9 @@ class ExitCode(IntEnum):
         SUCCESS: Command completed normally.
         GENERAL_ERROR: Unclassified runtime or inference failure.
         USAGE_OR_CONFIG_ERROR: Invalid CLI arguments, flags, or configuration.
-        MISSING_DEPENDENCY: Missing system binary (``ffmpeg``) or local weights.
+        MISSING_DEPENDENCY: Missing system binary (``ffmpeg`` / ``ffprobe``).
         NOT_FOUND: Requested audio file, directory, or transcript JSON missing.
+        AUTH_ERROR: Missing or unauthorized Hugging Face token for gated models.
         INTERRUPTED: Terminated by ``SIGINT`` / user abort (128 + 2).
     """
 
@@ -51,6 +53,7 @@ class ExitCode(IntEnum):
     USAGE_OR_CONFIG_ERROR = 2
     MISSING_DEPENDENCY = 3
     NOT_FOUND = 4
+    AUTH_ERROR = 5
     INTERRUPTED = 130
 
 
@@ -177,7 +180,7 @@ def configure_logging(
         setattr(file_handler, _MANAGED_HANDLER_ATTR, True)
         pkg_logger.addHandler(file_handler)
 
-    # At -vv, surface third-party ASR diagnostics alongside package logs.
+    # At -vv, surface third-party WhisperX/Pyannote diagnostics alongside app logs.
     if runtime.verbose >= 2:
         for third_party_name in _THIRD_PARTY_LOGGERS:
             ext_logger = logging.getLogger(third_party_name)
@@ -225,8 +228,8 @@ def map_error_to_exit_code(exc: TranscriberError) -> ExitCode:
     """Translate a domain exception into its stable CLI exit code.
 
     Args:
-        exc: Domain error raised during configuration, audio handling, or ML
-            inference.
+        exc: Domain error raised during configuration, auth, audio handling, or
+            ML inference.
 
     Returns:
         Corresponding ``ExitCode`` member.
@@ -237,4 +240,6 @@ def map_error_to_exit_code(exc: TranscriberError) -> ExitCode:
         return ExitCode.MISSING_DEPENDENCY
     if isinstance(exc, ArtifactNotFoundError):
         return ExitCode.NOT_FOUND
+    if isinstance(exc, AuthError):
+        return ExitCode.AUTH_ERROR
     return ExitCode.GENERAL_ERROR

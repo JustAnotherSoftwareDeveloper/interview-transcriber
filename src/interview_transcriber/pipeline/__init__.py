@@ -6,6 +6,7 @@ from interview_transcriber.pipeline.alignment import (
     apply_speaker_names,
     assign_speakers_to_words,
     merge_speaker_turns,
+    smooth_speaker_islands,
     summarize_speakers,
 )
 from interview_transcriber.pipeline.formatters import (
@@ -17,10 +18,6 @@ from interview_transcriber.pipeline.formatters import (
     render_text,
     render_transcript,
     render_vtt,
-)
-from interview_transcriber.pipeline.model_store import (
-    DiarizationModelPaths,
-    SherpaModelStore,
 )
 from interview_transcriber.pipeline.models import (
     OutputFormat,
@@ -44,14 +41,12 @@ from interview_transcriber.pipeline.service import TranscriptionService
 
 __all__ = [
     "AudioProcessor",
-    "DiarizationModelPaths",
     "Diarizer",
     "OutputFormat",
     "ProgressReporter",
     "RawSegment",
     "RunOptions",
     "RunResult",
-    "SherpaModelStore",
     "SpeakerSpan",
     "SpeakerSummary",
     "SpeakerTurn",
@@ -71,5 +66,6 @@ __all__ = [
     "render_text",
     "render_transcript",
     "render_vtt",
+    "smooth_speaker_islands",
     "summarize_speakers",
 ]

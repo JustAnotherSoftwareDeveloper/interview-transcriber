@@ -1,4 +1,4 @@
-"""Pure word-to-speaker alignment, turn merging, and speaker summaries.
+"""Pure word-to-speaker alignment, island smoothing, turn merging, and summaries.
 
 All functions in this module are deterministic and side-effect-free, operating
 exclusively on immutable domain dataclasses so they can be tested directly
@@ -22,10 +22,13 @@ if TYPE_CHECKING:
 
     from interview_transcriber.pipeline.models import RawSegment, SpeakerSpan
 
-# Whisper tokenizers occasionally split contractions ("n't", "'s") or closing
-# punctuation into standalone word items; attach these to the preceding word
-# without inserting an extra space.
-_ATTACH_LEFT_PUNCT = re.compile(r"^[,.;:!?\)\]\}%']|^(?:n't|'s|'re|'ve|'ll|'d|'m)\b")
+# Whisper tokenizers occasionally split contractions ("n't", "'s"), compound
+# hyphen suffixes ("-being", "-hmm", "-50"), or closing punctuation into
+# standalone tokens; attach these to the preceding word without a stray space.
+_ATTACH_LEFT_PUNCT = re.compile(
+    r"^[,.;:!?\)\]\}%']|^-[A-Za-z0-9]|^(?:n't|'s|'re|'ve|'ll|'d|'m)\b"
+)
+_SENTENCE_END = re.compile(r"[.?!][\"')\]]*$")
 _MULTI_SPACE = re.compile(r"\s+")
 DEFAULT_SPEAKER = "SPEAKER_00"
 
@@ -46,16 +49,18 @@ def _pick_speaker(start: float, end: float, spans: Sequence[SpeakerSpan]) -> str
     if not spans:
         return DEFAULT_SPEAKER
 
-    best_overlap = 0.0
-    best_speaker: str | None = None
+    # Accumulate overlap per speaker rather than per individual span so rapid
+    # back-to-back spans from the same speaker are weighted accurately.
+    speaker_overlaps: dict[str, float] = {}
     for span in spans:
         ov = _overlap(start, end, span.start, span.end)
-        if ov > best_overlap:
-            best_overlap = ov
-            best_speaker = span.speaker_id
+        if ov > 0.0:
+            speaker_overlaps[span.speaker_id] = (
+                speaker_overlaps.get(span.speaker_id, 0.0) + ov
+            )
 
-    if best_speaker is not None:
-        return best_speaker
+    if speaker_overlaps:
+        return max(speaker_overlaps.items(), key=lambda item: item[1])[0]
 
     # Words near VAD boundaries can land in narrow gaps between diarizer spans;
     # fall back to whichever span boundary is closest to the word's midpoint.
@@ -70,11 +75,11 @@ def assign_speakers_to_words(
 ) -> tuple[LabeledWord, ...]:
     """Assign each recognized word to the best-matching diarization speaker span.
 
-    Matches by maximum temporal overlap first, falling back to the nearest span
-    to the word midpoint when a word falls inside an unattributed gap. When a
-    segment lacks word-level timestamps, synthesizes a single word covering the
-    entire segment; when ``spans`` is empty (single-speaker mode), assigns
-    ``DEFAULT_SPEAKER``.
+    Matches by cumulative temporal overlap per speaker first, falling back to
+    the nearest span to the word midpoint when a word falls inside an
+    unattributed gap. When a segment lacks word-level timestamps, synthesizes a
+    single word covering the entire segment; when ``spans`` is empty
+    (single-speaker mode), assigns ``DEFAULT_SPEAKER``.
 
     Args:
         segments: Ordered raw ASR segments from a transcription backend.
@@ -101,6 +106,52 @@ def assign_speakers_to_words(
             speaker = _pick_speaker(segment.start, segment.end, spans)
             labeled.append(LabeledWord(speaker=speaker, word=synthetic))
     return tuple(labeled)
+
+
+def smooth_speaker_islands(
+    labeled_words: Sequence[LabeledWord],
+    *,
+    max_gap_seconds: float = 0.75,
+) -> tuple[LabeledWord, ...]:
+    """Eliminate single-word mid-sentence speaker flickers caused by boundary jitter.
+
+    When a single word attributed to speaker B sits tightly between two words
+    from speaker A with no sentence-ending punctuation on the previous or
+    current word, re-attributes that word to speaker A. Genuine standalone
+    backchannels such as ``"Yeah."`` or ``"Right."`` are preserved because they
+    terminate with sentence punctuation or sit across wider pause gaps.
+
+    Args:
+        labeled_words: Time-ordered speaker-labeled words.
+        max_gap_seconds: Maximum silence gap on each side eligible for smoothing.
+
+    Returns:
+        Smoothed tuple of ``LabeledWord`` items with identical word tokens.
+    """
+    if len(labeled_words) < 3:
+        return tuple(labeled_words)
+
+    smoothed = list(labeled_words)
+    for idx in range(1, len(smoothed) - 1):
+        prev_item = smoothed[idx - 1]
+        curr_item = smoothed[idx]
+        next_item = smoothed[idx + 1]
+        if prev_item.speaker != next_item.speaker:
+            continue
+        if curr_item.speaker == prev_item.speaker:
+            continue
+        gap_before = curr_item.word.start - prev_item.word.end
+        gap_after = next_item.word.start - curr_item.word.end
+        if gap_before > max_gap_seconds or gap_after > max_gap_seconds:
+            continue
+        # Preserve standalone backchannels ("Yeah.", "Right?") that end or
+        # follow a completed sentence.
+        if _SENTENCE_END.search(prev_item.word.text.strip()):
+            continue
+        if _SENTENCE_END.search(curr_item.word.text.strip()):
+            continue
+        smoothed[idx] = LabeledWord(speaker=prev_item.speaker, word=curr_item.word)
+    return tuple(smoothed)
 
 
 def join_words_text(words: Sequence[Word]) -> str:

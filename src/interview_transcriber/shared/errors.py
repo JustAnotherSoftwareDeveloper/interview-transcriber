@@ -1,6 +1,6 @@
 """Domain exception hierarchy for ``interview-transcriber``.
 
-All expected configuration, filesystem, audio-decoding, model-download, and
+All expected configuration, authentication, filesystem, audio-decoding, and
 inference errors inherit from ``TranscriberError`` so the CLI boundary can map
 them to predictable ``ExitCode`` values without leaking raw tracebacks.
 """
@@ -16,24 +16,24 @@ class ConfigError(TranscriberError):
     """Raised when CLI flags, environment settings, or TOML config are invalid."""
 
 
+class AuthError(TranscriberError):
+    """Raised when a Hugging Face token is missing, invalid, or lacks gated access."""
+
+
 class DependencyMissingError(TranscriberError):
-    """Raised when a required binary (such as ``ffmpeg``) or model file is absent."""
+    """Raised when a required system binary (such as ``ffmpeg``) is absent."""
 
 
 class AudioError(TranscriberError):
     """Raised when an audio or video file cannot be probed, decoded, or sliced."""
 
 
-class ModelDownloadError(TranscriberError):
-    """Raised when downloading or extracting local diarization weights fails."""
-
-
 class TranscriptionError(TranscriberError):
-    """Raised when speech-to-text model loading or inference fails."""
+    """Raised when WhisperX speech-to-text or forced alignment fails."""
 
 
 class DiarizationError(TranscriberError):
-    """Raised when local speaker diarization fails."""
+    """Raised when WhisperX/Pyannote speaker diarization fails."""
 
 
 class ArtifactNotFoundError(TranscriberError):
