@@ -1,0 +1,57 @@
+target-version = "py312"
+line-length = 88
+
+[format]
+docstring-code-format = true
+
+[lint]
+select = [
+    "E",
+    "W",
+    "F",
+    "I",
+    "UP",
+    "B",
+    "D",
+    "G",
+    "LOG",
+    "S",
+    "ASYNC",
+    "DTZ",
+    "TRY",
+    "PT",
+    "SIM",
+    "TC",
+    "ERA",
+    "PERF",
+    "PLC",
+    "PLE",
+    "PLW",
+    "RUF",
+]
+ignore = [
+    "COM812",
+    "D206",
+    "D300",
+    "ISC001",
+    "TRY003",
+]
+
+[lint.pydocstyle]
+convention = "google"
+
+[lint.flake8-type-checking]
+strict = true
+runtime-evaluated-base-classes = [
+    "pydantic.BaseModel",
+    "pydantic_settings.BaseSettings",
+]
+
+[lint.per-file-ignores]
+"tests/**/*" = [
+    "D",
+    "S101",
+    "S105",
+    "S106",
+    "PLR2004",
+]
